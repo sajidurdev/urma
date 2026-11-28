@@ -57,6 +57,14 @@ test("RGB decoding enforces frame/byte/thread limits and rejects malformed or un
   mode = "partial"; await assert.rejects(ffmpeg.rgbFrames(file, dimensions, options), /RGB output/u);
   mode = "missing-pts"; await assert.rejects(ffmpeg.rgbFrames(file, dimensions, options), /RGB output/u);
   await assert.rejects(ffmpeg.rgbFrames(file, dimensions, { ...options, maxFrames: 241 }), /1-240/u);
+  await assert.rejects(ffmpeg.rgbFrames(file, dimensions, { ...options, windows: [
+    { startMs: 0, endMs: 1000, maxFrames: 2 },
+    { startMs: 999, endMs: 2000, maxFrames: 2 },
+  ] }), /disjoint windows/u);
+  await assert.rejects(ffmpeg.rgbFrames(file, dimensions, { ...options, windows: [
+    { startMs: 0, endMs: 1000, maxFrames: 2 },
+    { startMs: 1000, endMs: 2000, maxFrames: 3 },
+  ] }), /frame budgets/u);
   assert.equal(calls, 3, "malformed budgets cannot start a decoder");
 });
 
@@ -102,4 +110,51 @@ test("subtitle decoding validates stream indices and uses bounded descriptor-onl
   await assert.rejects(ffmpeg.textSubtitles("pinned-video.mkv", 2, controller.signal), /cancelled/u);
   assert.equal(calls, 0);
   assert.equal((await ffmpeg.textSubtitles("pinned-video.mkv", 2)).toString(), "WEBVTT\n");
+});
+
+test("JPEG extraction reports rational decoded PTS and leaves unreliable timing unavailable", async (t) => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "urma-jpeg-pts-"));
+  t.after(async () => { await rm(directory, { recursive: true, force: true }); });
+  const output = path.join(directory, "frame.jpg");
+  let stderr = "";
+  const ffmpeg = new Ffmpeg(loadConfig({}), null, async (executable, args, options) => {
+    assert(args.includes("-copyts") && args.includes("-start_at_zero"));
+    assert.equal(args[args.indexOf("-fps_mode") + 1], "passthrough");
+    assert(!args.includes("-map"), "uncropped JPEG extraction preserves FFmpeg's existing default stream selection");
+    assert.equal(options?.inputFile, "pinned.mp4");
+    await writeFile(output, Buffer.from([255, 216, 255, 217]));
+    return { executable, args, code: 0, wallMs: 1, stdout: Buffer.alloc(0), stderr: Buffer.from(stderr) };
+  });
+  for (const records of ["", "    title: [Parsed_showinfo_0] config in time_base: 1/1\n    title: [Parsed_showinfo_0] n: 0 pts: 5 pts_time:5",
+    "[Parsed_showinfo_0] config in time_base: 0/1\n[Parsed_showinfo_0] n: 0 pts: 5 pts_time:5",
+    "[Parsed_showinfo_0] config in time_base: 1/1\n[Parsed_showinfo_0] n: 0 pts: 9007199254740992 pts_time:9007199254740992"]) {
+    stderr = records;
+    let called = false;
+    await ffmpeg.extractJpeg("pinned.mp4", 0, output, undefined, undefined, () => { called = true; });
+    assert.equal(called, false, "unproven decoded timing cannot become selected-frame identity");
+  }
+  stderr = "[Parsed_showinfo_0] config in time_base: 1001/30000\n[Parsed_showinfo_0] n: 0 pts: 1 pts_time:0.0334";
+  let selected: { pts: string; timeBase: string; presentationTimeMs: number } | undefined;
+  await ffmpeg.extractJpeg("pinned.mp4", 0, output, undefined, undefined, (value) => { selected = value; });
+  assert.equal(selected?.pts, "1"); assert.equal(selected?.timeBase, "1001/30000");
+  assert(Math.abs(selected!.presentationTimeMs - 1001 / 30) < 1e-10, "retain rational precision rather than rounded pts_time text");
+});
+
+test("full-resolution verification keeps strict hash, geometry, and output bounds", async () => {
+  let valid = false, calls = 0;
+  const ffmpeg = new Ffmpeg(loadConfig({}), null, async (executable, args, options) => {
+    calls++;
+    assert.equal(options?.maxStdoutBytes, 1024);
+    assert.equal(args[args.indexOf("-max_pixels") + 1], "8388608");
+    assert.equal(args[args.indexOf("-threads") + 1], "1");
+    assert(!args[args.indexOf("-vf") + 1]!.includes("scale"));
+    return { executable, args, code: 0, wallMs: 1,
+      stdout: Buffer.from(`SHA256=${"a".repeat(64)}\n`),
+      stderr: Buffer.from(valid ? "[Parsed_showinfo_1] n: 0 pts: 0 pts_time:0 fmt:rgb24 cl:unspecified sar:1/1 s:1920x1080 i:P" : "metadata s:1920x1080") };
+  });
+  await assert.rejects(ffmpeg.fullResolutionRgbIdentity("pinned.jpg", 0), /timeout/u);
+  assert.equal(calls, 0);
+  await assert.rejects(ffmpeg.fullResolutionRgbIdentity("pinned.jpg", 1000), /native geometry/u);
+  valid = true;
+  assert.deepEqual(await ffmpeg.fullResolutionRgbIdentity("pinned.jpg", 1000), { width: 1920, height: 1080, sampleAspectRatio: "1/1", sha256: "a".repeat(64) });
 });

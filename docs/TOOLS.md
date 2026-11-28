@@ -210,7 +210,15 @@ Optional top-level arguments:
 Urma selects the first decodable presentation frame at or after the requested
 time. `atMs`, `timestampMs`, and `requestedAtMs` are requested times, not measured
 decoder timestamps. Different requests can select the same frame, including in
-variable-frame-rate videos. Acquisition can need a reusable video copy; selected
+variable-frame-rate videos. New extractions include `selectedFrame` when FFmpeg
+provides reliable decoded timing: `presentationTimeMs` is the selected frame's
+source time (possibly fractional), while `pts` and `timeBase` retain the decoder
+timestamp relative to the transport input's container origin. `timeline: "source"`
+describes `presentationTimeMs`. Equal JPEG hashes can still have different PTS.
+Older cached frames or missing timestamp records omit `selectedFrame`; requested
+times never substitute for measured timing. Cadence service timing is `measured`
+when available and `unavailable` otherwise.
+Acquisition can need a reusable video copy; selected
 HLS sources support targeted sections. Neither path guarantees fixed latency.
 
 Individual results contain frame resources. Panels are derived JPEGs with labels
@@ -283,7 +291,7 @@ It scans the full displayed frame; `crop` affects retrieved images, not the scan
 | Discovery option | Default | Accepted values |
 | --- | ---: | --- |
 | `maxFrames` | 120 | 4–240 output frames across coarse and fine scans |
-| `maxScanMs` | 30000 | 1–30000 ms, starting at the range start |
+| `maxScanMs` | 30000 | 1–30000 ms total across sampled windows |
 | `sceneThreshold` | 10 | Greater than 0 and at most 100 |
 | `minChangedRatio` | 0.08 | Greater than 0 and at most 1 |
 | `keyframeAssist` | `false` | Boolean; optional coarse scan followed by a fine scan |
@@ -291,15 +299,24 @@ It scans the full displayed frame; `crop` affects retrieved images, not the scan
 A candidate qualifies at either threshold. Candidates rank by the larger of
 scene score divided by 100 and changed-pixel fraction, with earlier ties first;
 selected candidates are retrieved in time order. `candidateCount` and
-`omittedCandidateCount` report budget omissions. Keyframe assistance can narrow
-the fine scan window and miss transitions elsewhere. Scanning preserves decoded
-presentation times without synthesizing frames to impose a constant frame rate.
+`omittedCandidateCount` report budget omissions. Dense or long intervals divide
+the frame budget among up to eight deterministic windows spanning the requested
+range. Discovery preserves decoded presentation times and scores transitions
+within each sampled window. A change across an unexamined gap does not qualify
+as a transition. Optional keyframe scouting shares the frame budget.
 
 `discovery` retains scan bounds, thresholds, provenance, decoded times, candidates,
 and truncation flags. Candidate request times round decoded times down to integer
-milliseconds; their JPEGs still follow ordinary frame selection and expose no
-measured selected-frame timestamp. `scanSamplingGaps` includes original range
-edges even when scanning stops early. Scan-only frames add no presented evidence.
+milliseconds; their JPEGs follow ordinary frame selection and can include
+`selectedFrame` independently of the scan's decoded time. `scanWindows` reports
+requested windows, per-window frame limits, emitted counts, and measured times.
+`scanInterval` is their enclosing range, not continuous coverage.
+`unobservedIntervals` lists every gap between decoded sample instants and the
+requested edges, retaining fractional timestamps. `scanSamplingGaps` keeps the
+five largest gaps using floored milliseconds for compatibility.
+`provenance.selectedFramePtsAvailable` is true only when every returned JPEG has
+measured selection timing; scan-only results leave it false. Scan-only frames
+add no presented evidence.
 No candidates means an empty `frames` array with no panel, not proof of no event.
 
 ### Crops, rulers, change hints, and grouping
@@ -328,10 +345,11 @@ At most 16 regions are returned;
 omitted counts and pixel fractions are reported. For crops, boxes map back to
 the full displayed frame, while ratios describe the cropped analysis area.
 `sourceCrop` identifies that area. Incompatible grids or crops produce an
-unavailable comparison with a reason. Hints use a grid up to 256 × 144;
-unsupported geometry includes aspect-ratio error above 5% and non-quarter-turn
-rotations. Encoding, scaling, and block boundaries can enlarge, merge, or miss
-changes. Crop suggestions provide context, not guaranteed text coverage.
+unavailable comparison with a reason. Analysis uses a grid up to 256 × 144 and
+approximates the displayed aspect ratio. The geometry is unsupported if the grid
+would introduce more than 5% aspect-ratio error or the source rotation is not a
+multiple of 90 degrees. Encoding, scaling, and block boundaries can enlarge,
+merge, or miss changes. Crop suggestions provide context around each region.
 
 `deduplicate` groups images for presentation only. All original observations,
 timestamps, canonical resources, crop scopes, and sampling gaps remain.
@@ -339,6 +357,10 @@ Groups use their first representative and require compatibility with every
 member, preventing chains of approximate matches. Different artifacts group
 only without resampling when pixels are identical or differ by a uniform offset
 of at most two levels per color channel. Local differences keep frames separate.
+For larger images, different artifacts group only when their decoded pixels
+match exactly at full resolution and their dimensions and sample aspect ratios
+agree. This match reports `fullResolutionVerification`. Distinct artifacts
+above the analysis pixel limit remain separate.
 A uniform brightness shift can still have meaning; similarity is not semantic equality.
 
 `deduplication` reports counts and groups with representative and member indexes,

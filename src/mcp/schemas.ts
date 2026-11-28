@@ -102,6 +102,7 @@ const deduplication = z.object({
       sourceRef: sourceRefSchema, sourceRevision: z.string().max(256), crop: cropGeometry.optional(),
       relation: z.enum(["representative", "identical-artifact", "native-rgb-identical", "uniform-native-offset"]),
       verifiedAgainstIndices: z.array(ms).max(11),
+      fullResolutionVerification: z.object({ width: positiveMs, height: positiveMs, sampleAspectRatio: z.string().regex(/^\d+\/\d+$/u).max(64), sha256: z.string().regex(/^[a-f0-9]{64}$/u) }).optional(),
       measurement: z.object({ width: z.number().int().min(4).max(256), height: z.number().int().min(4).max(144), blockSize: z.literal(4),
         globalChangedPixelRatio: z.literal(0), maximumChannelDelta: z.number().int().min(0).max(2),
         maximumBlockMeanDelta: z.number().min(0).max(2), blockMeanSpread: z.literal(0), channelOffsetSpread: z.literal(0),
@@ -115,6 +116,10 @@ const discovery = z.object({
   semanticInterpretation: z.literal(false), continuousObservation: z.literal(false),
   coordinateSpace: z.literal("individual-displayed-source"),
   interval, scanInterval: interval, analysis: analysisDimensions,
+  scanWindows: z.array(z.object({ startMs: presentationMs, endMs: presentationMs,
+    maxFrames: z.number().int().min(1).max(240), emittedFrames: z.number().int().min(0).max(240),
+    presentationTimesMs: z.array(presentationMs).max(240) })).max(8).optional(),
+  unobservedIntervals: z.array(z.object({ startMs: presentationMs, endMs: presentationMs })).max(241).optional(),
   budget: z.number().int().min(1).max(12), maxFrames: z.number().int().min(4).max(240), maxScanMs: z.number().int().min(1).max(30000),
   decodedAnalysisFrames: z.number().int().nonnegative().max(240), fineFrameCount: z.number().int().nonnegative().max(240),
   keyframeAssisted: z.boolean(), coarsePresentationTimesMs: z.array(presentationMs).max(24),
@@ -125,10 +130,11 @@ const discovery = z.object({
   frameLimitReached: z.boolean(), rangeLimited: z.boolean(),
   scanSamplingGaps: samplingGaps.extend({ timestampBasis: z.literal("decoded-presentation-floor-ms") }),
   provenance: z.object({ method: z.literal("ffmpeg-rgb24-scdet"), transportArtifactId: artifactIdSchema.nullable(),
+    transportArtifactIds: z.array(artifactIdSchema).max(9).optional(),
     ffmpegVersion: z.string().max(512).nullable(),
     timeline: z.literal("container-origin-relative"), ffmpegSceneThreshold: z.number().positive().max(100),
     minChangedRatio: z.number().positive().max(1), decoderThreads: z.literal(1), maxInputPixels: z.literal(8388608),
-    maxWallMs: z.number().int().positive().max(15000), selectedFramePtsAvailable: z.literal(false) }),
+    maxWallMs: z.number().int().positive().max(15000), selectedFramePtsAvailable: z.boolean() }),
 });
 
 const overviewProvenance = z.object({
@@ -560,6 +566,8 @@ const canonicalFrame = z.object({
   cacheHit: z.boolean(),
   crop: cropGeometry.optional(),
   preview: framePreview.optional(),
+  selectedFrame: z.object({ pts: z.string().regex(/^\d+$/u).max(32), timeBase: z.string().regex(/^\d+\/\d+$/u).max(64),
+    presentationTimeMs: z.number().nonnegative().max(Number.MAX_SAFE_INTEGER), timeline: z.literal("source") }).optional(),
 });
 
 const individualFramesOutput = z.object({
@@ -621,8 +629,8 @@ const panelFramesOutput = z.object({
 
 const scheduleTiming = z.object({
   requestedAtMs: ms,
-  selectedPresentationTimeMs: ms.nullable(),
-  status: z.literal("unavailable"),
+  selectedPresentationTimeMs: z.number().nonnegative().max(Number.MAX_SAFE_INTEGER).nullable(),
+  status: z.enum(["unavailable", "measured"]),
 });
 
 const scheduleSuccessSlot = z.object({

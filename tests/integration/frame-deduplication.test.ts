@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -105,7 +105,7 @@ test("downscaled visual comparisons never suppress a distinct high-resolution fr
   } }));
   assert.equal(result.deduplication?.representativeCount, 2);
   assert.deepEqual(result.deduplication?.groups.map((group) => group.members.map((member) => member.index)), [[0, 2, 3], [1]]);
-  assert.equal(result.deduplication?.decodedFrames, 0, "unsafe downsampled comparisons do not need an RGB decode");
+  assert.equal(result.deduplication?.decodedFrames, 2, "distinct HD artifacts require full-resolution verification");
 });
 
 test("representative panels retain full cell mappings and reduce actual panel bytes", async (t) => {
@@ -160,6 +160,50 @@ test("pairwise grouping prevents a chain of small global offsets from hiding a l
   } }));
   assert.equal(result.deduplication?.representativeCount, 2);
   assert.deepEqual(result.deduplication?.groups.map((group) => group.members.map((member) => member.index)), [[0, 1, 3], [2]]);
+});
+
+test("HD grouping verifies every native pixel and preserves a one-pixel UI change", async (t) => {
+  const { app, directory, plain } = await fixture(t, "large");
+  const original = path.join(directory, "hd.jpg"), tagged = path.join(directory, "hd-tagged.jpg"), changed = path.join(directory, "hd-changed.jpg");
+  const stretched = path.join(directory, "hd-stretched.jpg");
+  const rgb = Buffer.alloc(1920 * 1080 * 3, 100);
+  const input = path.join(directory, "hd.rgb");
+  await writeFile(input, rgb);
+  const encode = async (output: string) => await runChecked("ffmpeg", ["-v", "error", "-f", "rawvideo", "-pixel_format", "rgb24",
+    "-video_size", "1920x1080", "-i", input, "-frames:v", "1", "-pix_fmt", "yuvj444p", "-q:v", "1", "-y", output], { timeoutMs: 30000 });
+  await encode(original);
+  const bytes = await readFile(original);
+  const jfif = bytes.indexOf(Buffer.from("JFIF\0"));
+  const stretchedBytes = jfif >= 0 ? Buffer.from(bytes) : Buffer.concat([bytes.subarray(0, 2),
+    Buffer.from([255, 224, 0, 16, 74, 70, 73, 70, 0, 1, 2, 0, 0, 2, 0, 1, 0, 0]), bytes.subarray(2)]);
+  if (jfif >= 0) stretchedBytes.writeUInt16BE(2, jfif + 8);
+  await writeFile(stretched, stretchedBytes);
+  const decoder = new Ffmpeg(app.config);
+  const a = await decoder.fullResolutionRgbIdentity(original, 5000), b = await decoder.fullResolutionRgbIdentity(stretched, 5000);
+  assert.equal(a.sha256, b.sha256);
+  assert.notEqual(a.sampleAspectRatio, b.sampleAspectRatio);
+  // JPEG comment changes artifact identity without changing any decoded pixel.
+  await writeFile(tagged, Buffer.concat([bytes.subarray(0, 2), Buffer.from([0xff, 0xfe, 0, 6, 85, 82, 77, 65]), bytes.subarray(2)]));
+  rgb.set([255, 255, 255], (101 * 1920 + 173) * 3);
+  await writeFile(input, rgb); await encode(changed);
+  const frames = [];
+  for (const [index, file] of [original, tagged, changed, stretched].entries()) {
+    const blob = await app.blobs.putFile(file);
+    frames.push({ index, atMs: index, artifact: { artifactId: blob.artifactId, sourceRef: plain.sourceRef,
+      sourceRevision: plain.source.snapshotRevision, kind: "frame" as const, role: "evidence" as const,
+      mimeType: "image/jpeg", sha256: blob.sha256, byteSize: blob.byteSize, blobPath: blob.relativePath,
+      startMs: index, endMs: index, params: { atMs: index }, producer: {}, createdAt: new Date(0).toISOString() } });
+  }
+  assert.notEqual(frames[0]!.artifact.artifactId, frames[1]!.artifact.artifactId);
+  const result = await app.evidence.visualAnalyzer.group(frames, plain.investigationRef);
+  assert.deepEqual(result.groups.map((group) => group.members.map((member) => member.index)), [[0, 1], [2], [3]], "pixel changes and display-aspect changes stay separate");
+  assert.deepEqual(result.groups[0]!.members[1]!.fullResolutionVerification && {
+    width: result.groups[0]!.members[1]!.fullResolutionVerification!.width,
+    height: result.groups[0]!.members[1]!.fullResolutionVerification!.height,
+  }, { width: 1920, height: 1080 });
+  const repeat = await app.evidence.visualAnalyzer.group(frames, plain.investigationRef);
+  assert.equal(repeat.decodedFrames, 0);
+  assert.deepEqual(repeat.groups, result.groups);
 });
 
 test("cropped reverse-order points, bursts, and refinement retain their original sampling contracts", async (t) => {

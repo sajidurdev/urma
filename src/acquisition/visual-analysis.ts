@@ -12,12 +12,14 @@ import { Ffprobe } from "../subprocess/ffprobe.js";
 export type AnalysisBudget = Readonly<{ signal: AbortSignal; remainingMs: () => number }>;
 export type AnalysisFrame = Readonly<{ index: number; atMs: number; artifact: StoredArtifact }>;
 export const FRAME_DEDUPLICATION_VERSION = "conservative-frame-groups-v1";
-type CachedRgb = Readonly<{ rgb: Buffer; dimensions: AnalysisDimensions; nativeGrid: boolean }>;
+type CachedRgb = Readonly<{ rgb: Buffer; dimensions: AnalysisDimensions; nativeGrid: boolean; fullResolutionEligible: boolean }>;
+type FullResolutionIdentity = Readonly<{ width: number; height: number; sampleAspectRatio: string; sha256: string }>;
 type GroupMember = Readonly<{
   index: number; requestedAtMs: number; artifactId: ArtifactId; resource: string;
   sourceRef: SourceRef; sourceRevision: string; crop?: FrameCropGeometry;
   relation: "representative" | "identical-artifact" | "native-rgb-identical" | "uniform-native-offset";
   verifiedAgainstIndices: readonly number[];
+  fullResolutionVerification?: FullResolutionIdentity;
   measurement: Readonly<{ width: number; height: number; blockSize: 4; globalChangedPixelRatio: number;
     maximumChannelDelta: number; maximumBlockMeanDelta: number; blockMeanSpread: number; channelOffsetSpread: number }> | null;
 }>;
@@ -40,6 +42,7 @@ export function probedAnalysisDimensions(probe: Record<string, unknown>): Analys
 export class VisualAnalyzer {
   #active = 0;
   readonly #rgbCache = new Map<ArtifactId, CachedRgb>();
+  readonly #identityCache = new Map<ArtifactId, FullResolutionIdentity>();
   constructor(readonly config: UrmaConfig, readonly blobs: BlobStore) {}
 
   async withBudget<T>(signal: AbortSignal | undefined, worker: (budget: AnalysisBudget) => Promise<T>): Promise<T> {
@@ -79,13 +82,14 @@ export class VisualAnalyzer {
     const nativeGrid = stream.width === dimensions.width && stream.height === dimensions.height &&
       (sar === undefined || sar === "N/A" || sar === "0:1" || sar === "1:1") &&
       !((stream.side_data_list as Record<string, unknown>[] | undefined)?.some((item) => item.side_data_type === "Display Matrix"));
+    const fullResolutionEligible = Number(stream.width) * Number(stream.height) <= 8388608;
     // Downsampling can hide small changes, so it cannot establish a near match.
-    if (requireNativeGrid && !nativeGrid) return { rgb: Buffer.alloc(0), dimensions, nativeGrid, cacheHit: false, decoded: false };
+    if (requireNativeGrid && !nativeGrid) return { rgb: Buffer.alloc(0), dimensions, nativeGrid, fullResolutionEligible, cacheHit: false, decoded: false };
     const decoded = await new Ffmpeg(this.config).rgbFrames(file, dimensions, {
       seekMs: 0, endMs: 1000, maxFrames: 1, timeoutMs: budget.remainingMs(),
     }, budget.signal);
     if (decoded.length !== 1) throw new UrmaError("MEDIA_INVALID", "Canonical frame did not yield exactly one RGB analysis image");
-    const image = { rgb: decoded[0]!.rgb, dimensions, nativeGrid };
+    const image = { rgb: decoded[0]!.rgb, dimensions, nativeGrid, fullResolutionEligible };
     if (this.#rgbCache.size >= 32) this.#rgbCache.delete(this.#rgbCache.keys().next().value!);
     this.#rgbCache.set(frame.artifact.artifactId, image);
     return { ...image, cacheHit: false, decoded: true };
@@ -102,6 +106,7 @@ export class VisualAnalyzer {
         members: GroupMember[] }> = [];
       const groupFrames: AnalysisFrame[][] = [];
       const images = new Map<ArtifactId, CachedRgb>();
+      const identities = new Map<ArtifactId, FullResolutionIdentity>();
       let comparisons = 0, decodedFrames = 0, cacheHits = 0;
       const imageFor = async (frame: AnalysisFrame) => {
         let image = images.get(frame.artifact.artifactId);
@@ -115,11 +120,26 @@ export class VisualAnalyzer {
       };
       const sameScope = (a: AnalysisFrame, b: AnalysisFrame) => a.artifact.sourceRef === b.artifact.sourceRef &&
         a.artifact.sourceRevision === b.artifact.sourceRevision && stableJson(a.artifact.producer.crop ?? null) === stableJson(b.artifact.producer.crop ?? null);
+      const identityFor = async (frame: AnalysisFrame) => {
+        let identity = identities.get(frame.artifact.artifactId);
+        if (!identity) {
+          identity = this.#identityCache.get(frame.artifact.artifactId);
+          if (!identity) {
+            identity = await new Ffmpeg(this.config).fullResolutionRgbIdentity(this.blobs.pathForHash(frame.artifact.sha256), budget.remainingMs(), budget.signal);
+            decodedFrames++;
+            if (this.#identityCache.size >= 32) this.#identityCache.delete(this.#identityCache.keys().next().value!);
+            this.#identityCache.set(frame.artifact.artifactId, identity);
+          }
+          identities.set(frame.artifact.artifactId, identity);
+        }
+        return identity;
+      };
       for (const frame of frames) {
         budget.remainingMs();
         let selectedGroup = -1;
         let relation: GroupMember["relation"] = "representative";
         let measurement: GroupMember["measurement"] = null;
+        let fullResolutionVerification: FullResolutionIdentity | undefined;
         for (const [groupIndex, members] of groupFrames.entries()) {
           if (!sameScope(members[0]!, frame)) continue;
           if (members.some((member) => member.artifact.artifactId === frame.artifact.artifactId)) {
@@ -131,7 +151,15 @@ export class VisualAnalyzer {
           for (const member of members) {
             if (++comparisons > 66) throw new UrmaError("OUTPUT_LIMIT_EXCEEDED", "Frame grouping exceeded its 66-comparison processing budget");
             const a = await imageFor(member), b = await imageFor(frame);
-            if (!a.nativeGrid || !b.nativeGrid || a.dimensions.width !== b.dimensions.width || a.dimensions.height !== b.dimensions.height) {
+            if (!a.nativeGrid || !b.nativeGrid) {
+              if (!a.fullResolutionEligible || !b.fullResolutionEligible) { compatible = false; break; }
+              const left = await identityFor(member), right = await identityFor(frame);
+              if (left.width !== right.width || left.height !== right.height || left.sampleAspectRatio !== right.sampleAspectRatio || left.sha256 !== right.sha256) { compatible = false; break; }
+              fullResolutionVerification = right;
+              await setImmediate(); budget.remainingMs();
+              continue;
+            }
+            if (a.dimensions.width !== b.dimensions.width || a.dimensions.height !== b.dimensions.height) {
               compatible = false; break;
             }
             const delta = analyzeVisualDelta(a.rgb, b.rgb, a.dimensions, true);
@@ -149,13 +177,15 @@ export class VisualAnalyzer {
             break;
           }
           measurement = null;
+          fullResolutionVerification = undefined;
         }
         const previousIndices = selectedGroup >= 0 ? groupFrames[selectedGroup]!.map((member) => member.index) : [];
         const member: GroupMember = { index: frame.index, requestedAtMs: frame.atMs,
           artifactId: frame.artifact.artifactId, resource: investigationArtifactUri(ref, frame.artifact.artifactId),
           sourceRef: frame.artifact.sourceRef, sourceRevision: frame.artifact.sourceRevision,
           ...(frame.artifact.producer.crop ? { crop: frame.artifact.producer.crop as FrameCropGeometry } : {}),
-          relation, verifiedAgainstIndices: previousIndices, measurement };
+          relation, verifiedAgainstIndices: previousIndices, measurement,
+          ...(fullResolutionVerification ? { fullResolutionVerification } : {}) };
         if (selectedGroup < 0) {
           groupFrames.push([frame]);
           groups.push({ representativeIndex: frame.index, representativeAtMs: frame.atMs,

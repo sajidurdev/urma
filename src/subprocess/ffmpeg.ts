@@ -9,6 +9,8 @@ import { verifyRuntimeTool } from "../distribution/integrity.js";
 import type { AnalysisDimensions } from "../core/visual-delta.js";
 
 export type RgbFrame = Readonly<{ rgb: Buffer; presentationTimeMs: number; keyframe: boolean; sceneScore: number }>;
+export type RgbScanWindow = Readonly<{ startMs: number; endMs: number; maxFrames: number }>;
+export type SelectedFrameTimestamp = Readonly<{ pts: string; timeBase: string; presentationTimeMs: number }>;
 
 export class Ffmpeg {
   constructor(
@@ -39,6 +41,7 @@ export class Ffmpeg {
     output: string,
     signal?: AbortSignal,
     crop?: FrameCrop,
+    onSelectedFrame?: (selected: SelectedFrameTimestamp) => void,
   ): Promise<FrameCropGeometry | void> {
     if (crop) crop = validateFrameCrop(crop);
     await verifyRuntimeTool(this.config, "ffmpeg");
@@ -49,7 +52,7 @@ export class Ffmpeg {
       [
         ...mediaInput.args,
         "-v",
-        crop ? "info" : "error",
+        "info", "-copyts", "-start_at_zero",
         "-ss",
         (atMs / 1000).toFixed(9),
         "-i",
@@ -62,9 +65,10 @@ export class Ffmpeg {
           `crop=w='max(1,min(iw,ceil(iw*${crop.x + crop.w}/100))-min(iw-1,floor(iw*${crop.x}/100)))':` +
           `h='max(1,min(ih,ceil(ih*${crop.y + crop.h}/100))-min(ih-1,floor(ih*${crop.y}/100)))':` +
           `x='min(iw-1,floor(iw*${crop.x}/100))':y='min(ih-1,floor(ih*${crop.y}/100))':exact=1`,
-        ] : []),
+        ] : ["-vf", "showinfo"]),
         "-frames:v",
         "1",
+        "-fps_mode", "passthrough",
         "-pix_fmt",
         crop ? "yuvj444p" : "yuvj420p",
         "-q:v",
@@ -83,6 +87,18 @@ export class Ffmpeg {
         diagnosticRole: "ffmpeg-exact-frame",
       },
     );
+    // Parse anchored decoder records, never pts_time's rounded text or input metadata.
+    const stderr = result.stderr.toString("utf8");
+    const timebase = /^\[Parsed_showinfo_[^\]]+\] config in time_base:\s*(\d+)\/(\d+)/mu.exec(stderr);
+    const first = /^\[Parsed_showinfo_[^\]]+\].*?\bn:\s*0\s+pts:\s*(-?\d+)\s+pts_time:/mu.exec(stderr);
+    if (timebase && first) {
+      const pts = Number(first[1]), numerator = Number(timebase[1]), denominator = Number(timebase[2]);
+      const presentationTimeMs = pts * numerator * 1000 / denominator;
+      if ([pts, numerator, denominator].every(Number.isSafeInteger) && numerator > 0 && denominator > 0 &&
+        Number.isFinite(presentationTimeMs) && presentationTimeMs >= 0 && presentationTimeMs <= Number.MAX_SAFE_INTEGER) {
+        onSelectedFrame?.({ pts: first[1]!, timeBase: `${numerator}/${denominator}`, presentationTimeMs });
+      }
+    }
     try {
       const info = await stat(output);
       if (!info.isFile() || info.size < 1) throw new Error("empty output");
@@ -95,7 +111,7 @@ export class Ffmpeg {
       );
     }
     if (crop) {
-      const size = /\[Parsed_showinfo_[^\]]+\].*?\bn:\s*0\b.*?\bs:(\d+)x(\d+)\b/u.exec(result.stderr.toString("utf8"));
+      const size = /^\[Parsed_showinfo_[^\]]+\].*?\bn:\s*0\b.*?\bs:(\d+)x(\d+)\b/mu.exec(stderr);
       if (!size) {
         throw new UrmaError("MEDIA_INVALID", "Crop extraction omitted displayed-source geometry; retry from validated source media");
       }
@@ -106,7 +122,8 @@ export class Ffmpeg {
   async rgbFrames(
     media: string,
     dimensions: AnalysisDimensions,
-    options: Readonly<{ seekMs: number; endMs: number; maxFrames: number; keyframes?: boolean; scene?: boolean; sceneThreshold?: number; timeoutMs: number }>,
+    options: Readonly<{ seekMs: number; endMs: number; maxFrames: number; keyframes?: boolean; scene?: boolean; sceneThreshold?: number;
+      timeoutMs: number; windows?: readonly RgbScanWindow[] }>,
     signal?: AbortSignal,
   ): Promise<RgbFrame[]> {
     const { width, height } = dimensions;
@@ -117,18 +134,47 @@ export class Ffmpeg {
       (options.sceneThreshold !== undefined && (!Number.isFinite(options.sceneThreshold) || options.sceneThreshold <= 0 || options.sceneThreshold > 100))) {
       throw new UrmaError("INVALID_SOURCE", "RGB analysis requires a 4px grid within 256x144, 1-240 frames, ordered finite seek bounds and a 1-15000 ms timeout");
     }
+    const windows = options.windows;
+    if (windows && (windows.length < 2 || windows.length > 8 || options.keyframes || !options.scene ||
+      windows.some((window, index) => !Number.isFinite(window.startMs) || !Number.isFinite(window.endMs) ||
+        window.startMs < (windows[index - 1]?.endMs ?? options.seekMs) || window.endMs > options.endMs ||
+        window.startMs >= window.endMs || !Number.isSafeInteger(window.maxFrames) || window.maxFrames < 1) ||
+      windows.reduce((sum, window) => sum + window.maxFrames, 0) !== options.maxFrames)) {
+      throw new UrmaError("INVALID_SOURCE", "A shared RGB scan requires 2-8 ordered, disjoint windows within its time and frame budgets");
+    }
     await verifyRuntimeTool(this.config, "ffmpeg");
     const mediaInput = await subprocessMediaInput(media, this.remoteContext);
     const frameBytes = width * height * 3;
+    const seconds = (ms: number) => (ms / 1000).toFixed(9);
+    const scale = `scale=${width}:${height}:flags=area,setsar=1,format=rgb24`;
+    const scene = `scdet=threshold=${options.sceneThreshold ?? 10}`;
+    let graph: string | undefined;
+    if (windows) {
+      // Each expression register counts samples routed to its own scene detector.
+      const routes = windows.map((window, i) =>
+        `if(gte(t,${seconds(window.startMs)})*lt(t,${seconds(window.endMs)})*lt(ld(${i}),${window.maxFrames}),st(${i},ld(${i})+1)*0+${i + 1},0)`);
+      const inputLabels = windows.map((_, i) => `[window${i}]`).join("");
+      const outputLabels = windows.map((_, i) => `[scored${i}]`).join("");
+      graph = [
+        `[0:v:0]trim=end=${seconds(options.endMs)},select=n=${windows.length}:e='${routes.join("+")}'${inputLabels}`,
+        // Log native PTS before assigning disjoint ordinal ranges for the raw
+        // pipe. The interleaver's microsecond time base cannot reorder samples.
+        ...windows.map((_, i) => `[window${i}]${scale},${scene},metadata@score${i}=mode=print:key=lavfi.scd.score,` +
+          `showinfo@sample${i},settb=1/1000000,setpts=${i * options.maxFrames}+N[scored${i}]`),
+        `${outputLabels}interleave=n=${windows.length}[out]`,
+      ].join(";");
+    }
     const result = await this.runner(this.config.ffmpeg, [
       ...mediaInput.args, "-v", "info", "-copyts", "-start_at_zero",
       "-max_alloc", "67108864",
       "-threads", "1", "-filter_threads", "1", "-max_pixels", "8388608",
       ...(options.keyframes ? ["-skip_frame", "nokey"] : []),
       ...(options.seekMs > 0 ? ["-ss", (options.seekMs / 1000).toFixed(9)] : []),
-      "-i", mediaInput.input, "-map", "0:v:0", "-an", "-sn", "-dn",
-      "-to", (options.endMs / 1000).toFixed(9),
-      "-vf", `scale=${width}:${height}:flags=area,setsar=1,format=rgb24,${options.scene ? `scdet=threshold=${options.sceneThreshold ?? 10},metadata=mode=print:key=lavfi.scd.score,` : ""}showinfo`,
+      "-i", mediaInput.input,
+      ...(graph ? ["-filter_complex_threads", "1", "-filter_complex", graph, "-map", "[out]", "-enc_time_base", "1:1000000"] : [
+        "-map", "0:v:0", "-to", seconds(options.endMs), "-vf",
+        `${scale},${options.scene ? `${scene},metadata=mode=print:key=lavfi.scd.score,` : ""}showinfo`,
+      ]), "-an", "-sn", "-dn",
       "-frames:v", String(options.maxFrames), "-fps_mode", "passthrough",
       "-threads", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1",
     ], {
@@ -138,25 +184,42 @@ export class Ffmpeg {
       debug: this.config.debug, label: "ffmpeg", diagnosticRole: "ffmpeg-visual-analysis",
     });
     const stderr = result.stderr.toString("utf8");
-    const timebase = /^\[Parsed_showinfo_[^\]]+\] config in time_base:\s*(\d+)\/(\d+)/mu.exec(stderr);
-    const records = [...stderr.matchAll(/^\[Parsed_showinfo_[^\]]+\].*?\bn:\s*(\d+)\s+pts:\s*(-?\d+)\s+pts_time:[^\r\n]*?\bs:(\d+)x(\d+).*?\biskey:(\d+)/gmu)];
     const count = result.stdout.length / frameBytes;
-    if (!Number.isInteger(count) || count > options.maxFrames ||
-      (count > 0 && (!timebase || ![Number(timebase[1]), Number(timebase[2])].every((value) => Number.isSafeInteger(value) && value > 0) || records.length < count))) {
+    if (!Number.isInteger(count) || count > options.maxFrames) {
       throw new UrmaError("MEDIA_INVALID", "RGB output did not match its frame geometry or measured timestamp records");
     }
-    const scores = [...stderr.matchAll(/^\[Parsed_metadata_[^\]]+\] lavfi\.scd\.score=([0-9.]+)/gmu)].map((match) => Number(match[1]));
-    return Array.from({ length: count }, (_, index) => {
-      const record = records[index]!;
-      const presentationTimeMs = Number(record[2]) * Number(timebase![1]) * 1000 / Number(timebase![2]);
-      if (Number(record[1]) !== index || !Number.isSafeInteger(Number(record[2])) || Number(record[3]) !== width || Number(record[4]) !== height ||
-        !Number.isFinite(presentationTimeMs) || Math.abs(presentationTimeMs) > Number.MAX_SAFE_INTEGER ||
-        (options.scene && (!Number.isFinite(scores[index]) || scores[index]! < 0 || scores[index]! > 100))) {
-        throw new UrmaError("MEDIA_INVALID", "RGB frame timestamps, scene scores or display geometry changed during analysis");
+    const frames: RgbFrame[] = [];
+    for (const [branch, window] of (windows ?? [null]).entries()) {
+      const info = window ? `showinfo@sample${branch} ` : "Parsed_showinfo_";
+      const metadata = window ? `metadata@score${branch} ` : "Parsed_metadata_";
+      const timebases = [...stderr.matchAll(new RegExp(`^\\[${info}[^\\]]+\\] config in time_base:\\s*(\\d+)/(\\d+)`, "gmu"))];
+      const records = [...stderr.matchAll(new RegExp(`^\\[${info}[^\\]]+\\].*?\\bn:\\s*(\\d+)\\s+pts:\\s*(-?\\d+)\\s+pts_time:[^\\r\\n]*?\\bs:(\\d+)x(\\d+).*?\\biskey:(\\d+)`, "gmu"))];
+      const scores = [...stderr.matchAll(new RegExp(`^\\[${metadata}[^\\]]+\\] lavfi\\.scd\\.score=([0-9.]+)`, "gmu"))];
+      const branchCount = window ? records.length : count;
+      const numerator = Number(timebases[0]?.[1]), denominator = Number(timebases[0]?.[2]);
+      if (branchCount > (window?.maxFrames ?? records.length) || frames.length + branchCount > count ||
+        (window && (scores.length !== branchCount || timebases.length > 1)) ||
+        (branchCount > 0 && ![numerator, denominator].every((value) => Number.isSafeInteger(value) && value > 0))) {
+        throw new UrmaError("MEDIA_INVALID", "RGB output did not match its frame geometry or measured timestamp records");
       }
-      return { rgb: result.stdout.subarray(index * frameBytes, (index + 1) * frameBytes),
-        presentationTimeMs, keyframe: record[5] === "1", sceneScore: scores[index] ?? 0 };
-    });
+      for (let index = 0; index < branchCount; index++) {
+        const record = records[index]!;
+        const pts = Number(record[2]);
+        const presentationTimeMs = pts * numerator * 1000 / denominator;
+        const score = options.scene ? Number(scores[index]?.[1]) : 0;
+        if (Number(record[1]) !== index || !Number.isSafeInteger(pts) || Number(record[3]) !== width || Number(record[4]) !== height ||
+          !Number.isFinite(presentationTimeMs) || Math.abs(presentationTimeMs) > Number.MAX_SAFE_INTEGER ||
+          !Number.isFinite(score) || score < 0 || score > 100 || (window &&
+            (presentationTimeMs < window.startMs || presentationTimeMs >= window.endMs || presentationTimeMs <= (frames.at(-1)?.presentationTimeMs ?? -Infinity)))) {
+          throw new UrmaError("MEDIA_INVALID", "RGB frame timestamps, scene scores or display geometry changed during analysis");
+        }
+        const offset = frames.length * frameBytes;
+        frames.push({ rgb: result.stdout.subarray(offset, offset + frameBytes), presentationTimeMs,
+          keyframe: record[5] === "1", sceneScore: score });
+      }
+    }
+    if (frames.length !== count) throw new UrmaError("MEDIA_INVALID", "RGB output did not match its measured timestamp records");
+    return frames;
   }
 
   async textSubtitles(media: string, streamIndex: number, signal?: AbortSignal): Promise<Buffer> {
@@ -171,6 +234,30 @@ export class Ffmpeg {
       maxStdoutBytes: this.config.limits.resourceBytes, maxStderrBytes: this.config.limits.subprocessStderrBytes,
       debug: this.config.debug, label: "ffmpeg", diagnosticRole: "ffmpeg-embedded-subtitles" });
     return result.stdout;
+  }
+
+  /** Strict identity of every decoded RGB pixel; no scaling or tolerance. */
+  async fullResolutionRgbIdentity(media: string, timeoutMs: number, signal?: AbortSignal) {
+    if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 15_000) {
+      throw new UrmaError("INVALID_SOURCE", "Full-resolution verification requires a 1-15000 ms timeout");
+    }
+    await verifyRuntimeTool(this.config, "ffmpeg");
+    const input = await subprocessMediaInput(media, this.remoteContext);
+    const result = await this.runner(this.config.ffmpeg, [
+      ...input.args, "-v", "info", "-max_alloc", "67108864", "-threads", "1", "-filter_threads", "1", "-max_pixels", "8388608",
+      "-i", input.input, "-map", "0:v:0", "-an", "-sn", "-dn", "-vf", "format=rgb24,showinfo", "-frames:v", "1",
+      "-threads", "1", "-f", "hash", "-hash", "sha256", "pipe:1",
+    ], { signal, timeoutMs, inputFile: input.inputFile, maxStdoutBytes: 1024,
+      maxStderrBytes: Math.min(this.config.limits.subprocessStderrBytes, 64 * 1024),
+      debug: this.config.debug, label: "ffmpeg", diagnosticRole: "ffmpeg-full-resolution-identity" });
+    const hash = /^SHA256=([a-f0-9]{64})\s*$/u.exec(result.stdout.toString("utf8"));
+    const size = /^\[Parsed_showinfo_[^\]]+\].*?\bn:\s*0\b.*?\bfmt:rgb24\b.*?\bsar:(\d+)\/(\d+)\s+s:(\d+)x(\d+)\b/mu.exec(result.stderr.toString("utf8"));
+    const width = Number(size?.[3]), height = Number(size?.[4]);
+    if (!hash || ![width, height].every((value) => Number.isSafeInteger(value) && value > 0) || width * height > 8388608 ||
+      !Number.isSafeInteger(Number(size?.[1])) || !Number.isSafeInteger(Number(size?.[2])) || Number(size?.[2]) < 1) {
+      throw new UrmaError("MEDIA_INVALID", "Full-resolution RGB verification omitted its hash or valid native geometry");
+    }
+    return { width, height, sampleAspectRatio: `${size![1]}/${size![2]}`, sha256: hash[1]! };
   }
 
   async cropJpeg(

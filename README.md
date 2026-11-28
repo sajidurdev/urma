@@ -5,12 +5,13 @@
   <br /><br />
   <strong>Let your AI agent look inside videos.</strong>
   <br /><br />
-  <a href="#example">Example</a> ·
-  <a href="#quick-start">Quick start</a> ·
-  <a href="#configuration">Configuration</a> ·
+  <a href="#example">Example</a>&nbsp;&nbsp;
+  <a href="#quick-start">Quick start</a>&nbsp;&nbsp;
+  <a href="#architecture">Architecture</a>&nbsp;&nbsp;
+  <a href="#configuration">Configuration</a>&nbsp;&nbsp;
   <a href="#supported-sources-and-limitations">Supported sources</a>
   <br /><br />
-  <sub><code>urma-mcp</code> · Model Context Protocol</sub>
+  <sub><code>urma-mcp</code> (Model Context Protocol)</sub>
 </div>
 
 Urma is a local **Model Context Protocol (MCP) server for video inspection**.
@@ -35,17 +36,6 @@ Give your connected agent a public software walkthrough URL, then ask:
 For a video with captions, the agent can open it with `inspect_video`, locate
 “dark mode” with `search_transcript`, and compare nearby images with `get_frames`.
 The answer can distinguish what the presenter said from what was visible.
-
-```mermaid
-flowchart TD
-    accTitle: Urma video question workflow
-    accDescr: An AI agent retrieves video evidence from Urma, interprets it, and answers the user.
-    User[You] --> Agent[AI agent]
-    Agent --> Urma
-    Urma --> Evidence[Video evidence]
-    Evidence --> Review[AI agent]
-    Review --> Answer[Answer]
-```
 
 ## Quick start
 
@@ -113,6 +103,14 @@ Setup preserves unrelated entries and updates Urma's command, arguments, and
 `env.URMA_DATA_DIR`. Restart the client afterward. A registration failure is
 reported separately from installation; a healthy runtime can still be connected
 manually.
+
+## Architecture
+
+![Urma request flow from the MCP server through source resolution, acquisition, the evidence store, and the Safe Proxy](https://raw.githubusercontent.com/sajidurdev/urma/main/assets/urma-architecture.png)
+
+1. `inspect_video` resolves an allowed local file or a public URL and pins the investigation to a source revision. Local access and network access have separate boundaries. Remote requests from yt-dlp and FFmpeg tools pass through the local Safe Proxy.
+2. The evidence service checks the cache before acquiring captions or decoding requested frames. SQLite stores source, investigation, and observation records. The blob store retains verified artifact bytes by content hash.
+3. The MCP server returns caption matches or visual samples with timestamps, gaps, and resource links. An investigation can read the artifacts it has been shown. The client interprets the returned evidence.
 
 ## Configuration
 

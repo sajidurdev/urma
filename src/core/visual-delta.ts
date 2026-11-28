@@ -20,15 +20,25 @@ export function analysisDimensions(width: number, height: number, sar = 1, rotat
   const turned = Math.abs(rotation % 180) === 90;
   const displayWidth = turned ? height : width * sar;
   const displayHeight = turned ? width * sar : height;
+  if (![displayWidth, displayHeight].every((value) => Number.isFinite(value) && value > 0)) {
+    throw new UrmaError("MEDIA_INVALID", "Visual analysis display dimensions overflowed; verify the source sample aspect ratio");
+  }
   const maxWidth = Math.min(MAX_ANALYSIS_WIDTH, Math.max(4, Math.floor(displayWidth / 4) * 4));
   const maxHeight = Math.min(MAX_ANALYSIS_HEIGHT, Math.max(4, Math.floor(displayHeight / 4) * 4));
   let w = 4, h = 4, aspectRatioError = Infinity;
+  let usefulW = 0, usefulH = 0, usefulError = Infinity;
   for (let candidateH = 4; candidateH <= maxHeight; candidateH += 4) for (let candidateW = 4; candidateW <= maxWidth; candidateW += 4) {
     const error = Math.abs((candidateW / candidateH) / (displayWidth / displayHeight) - 1);
+    const area = candidateW * candidateH;
+    if (error <= .01 && (area > usefulW * usefulH || (area === usefulW * usefulH && error < usefulError))) {
+      usefulW = candidateW; usefulH = candidateH; usefulError = error;
+    }
     if (error < aspectRatioError - 1e-12 || (Math.abs(error - aspectRatioError) <= 1e-12 && candidateW * candidateH > w * h)) {
       w = candidateW; h = candidateH; aspectRatioError = error;
     }
   }
+  if (usefulW) return { width: usefulW, height: usefulH, aspectRatioError: usefulError };
+  // Retain the existing 5% allowance for small/extreme grids that cannot meet 1%.
   if (aspectRatioError > 0.05) {
     throw new UrmaError("MEDIA_INVALID", "Displayed aspect ratio cannot fit the 256x144 analysis grid within 5% rounding error; use a less extreme source region");
   }

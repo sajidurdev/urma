@@ -82,6 +82,7 @@ import {
 } from "../subprocess/versions.js";
 import { compactState, deriveInvestigationState } from "./state.js";
 import { redactModelText } from "../subprocess/redaction.js";
+import type { SelectedFrameTimestamp } from "../subprocess/ffmpeg.js";
 
 const MAX_TRANSCRIPT_SEGMENTS = 200;
 const MAX_TRANSCRIPT_CHARACTERS = 16_000;
@@ -108,8 +109,9 @@ type FramesInput = {
   refinement?: Readonly<{ policy: "largest-gap-midpoint-v1"; startMs: number; endMs: number; budget: number; basis: "visual" | "exact" }>;
 };
 
-function cropFields(artifact: StoredArtifact): { crop?: FrameCropGeometry } {
-  return artifact.params.crop ? { crop: artifact.producer.crop as FrameCropGeometry } : {};
+function cropFields(artifact: StoredArtifact): { crop?: FrameCropGeometry; selectedFrame?: SelectedFrameTimestamp & { timeline: "source" } } {
+  return { ...(artifact.params.crop ? { crop: artifact.producer.crop as FrameCropGeometry } : {}),
+    ...(artifact.producer.selectedFrame ? { selectedFrame: artifact.producer.selectedFrame as SelectedFrameTimestamp & { timeline: "source" } } : {}) };
 }
 
 function normalize(value: string): string {
@@ -1614,7 +1616,8 @@ export class EvidenceService {
             index,
             requestedAtMs: outcome.atMs,
             status: "success" as const,
-            timing,
+            timing: outcome.artifact.producer.selectedFrame ? { ...timing, status: "measured" as const,
+              selectedPresentationTimeMs: (outcome.artifact.producer.selectedFrame as SelectedFrameTimestamp).presentationTimeMs } : timing,
             artifactId: outcome.artifact.artifactId,
             mimeType: outcome.artifact.mimeType,
             byteSize: outcome.artifact.byteSize,
@@ -1958,7 +1961,9 @@ export class EvidenceService {
     const result = await this.#getFrames({ ...rest, request: { kind: "points", timesMs }, discovery: discovered }, signal);
     if ("schedule" in result) throw new UrmaError("INTERNAL_ERROR", "Discovery point retrieval unexpectedly returned a cadence schedule");
     const samplingGaps = summarizeSamplingGaps(discovered.interval.startMs, discovered.interval.endMs, timesMs, "requested");
-    return { ...result, discovery: discovered, samplingGaps };
+    const returned = "frames" in result ? result.frames : result.cells;
+    return { ...result, discovery: { ...discovered, provenance: { ...discovered.provenance,
+      selectedFramePtsAvailable: returned.length > 0 && returned.every((frame) => frame.selectedFrame !== undefined) } }, samplingGaps };
   }
 
   private async selectFrames(
