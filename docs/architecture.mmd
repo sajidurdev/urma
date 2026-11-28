@@ -1,0 +1,84 @@
+---
+config:
+  theme: base
+  look: classic
+  themeVariables:
+    fontFamily: Segoe UI
+    fontSize: 16px
+    background: transparent
+    lineColor: '#6683ad'
+    edgeLabelBackground: transparent
+    primaryTextColor: '#13264b'
+  themeCSS: |
+    .node rect.basic {
+      rx: 12px;
+      ry: 12px;
+    }
+    .nodeLabel strong {
+      font-weight: 650;
+    }
+    .nodeLabel p {
+      line-height: 1.4;
+    }
+    .nodeLabel small {
+      font-size: 13px;
+      font-weight: 500;
+      opacity: 0.85;
+    }
+    .edgeLabel .labelBkg {
+      background-color: transparent;
+    }
+    .edgeLabel p {
+      padding: 2px 9px;
+      border: 1px solid #b6c7e4;
+      border-radius: 999px;
+      background-color: #f0f5ff;
+      color: #27416c;
+      font-size: 13px;
+      font-weight: 600;
+    }
+  flowchart:
+    htmlLabels: true
+    wrappingWidth: 220
+    nodeSpacing: 28
+    rankSpacing: 23
+    padding: 14
+    diagramPadding: 12
+    curve: monotoneY
+---
+flowchart TB
+    accTitle: Urma request and evidence flow
+    accDescr: An MCP client calls Urma over stdio. The evidence service resolves and pins a source, acquires captions or visual samples, and records presented observations. Remote fetches use the local Safe Proxy.
+
+    Client["<strong>MCP client</strong>"]
+    Server["<strong>MCP server</strong><br/><small>stdio transport</small>"]
+    Evidence["<strong>Evidence service</strong>"]
+    Resolve["<strong>Source resolution</strong><br/><small>Pins the revision</small>"]
+    Acquire["<strong>Acquisition and analysis</strong><br/><small>yt-dlp, FFmpeg, ffprobe</small>"]
+    Store[("<strong>Evidence store</strong><br/><small>SQLite and hashed blobs</small>")]
+    Local["<strong>Allowed local files</strong>"]
+    Proxy["<strong>Safe Proxy</strong>"]
+    Web["<strong>Public video provider</strong>"]
+
+    Client <--> Server
+    Server <--> Evidence
+    Evidence --> Resolve
+    Evidence --> Acquire
+    Evidence <--> Store
+    Resolve --> Local
+    Resolve -->|"Metadata"| Proxy
+    Acquire -->|"Media and captions"| Proxy
+    Proxy <--> Web
+
+    linkStyle default stroke-width:1.7px
+
+    classDef boundary fill:#214b9c,stroke:#749aee,color:#ffffff,stroke-width:1.4px
+    classDef service fill:#0d204e,stroke:#6c98ff,color:#ffffff,stroke-width:1.8px
+    classDef work fill:#e7efff,stroke:#7997d6,color:#132f62,stroke-width:1.4px
+    classDef state fill:#e7f6f5,stroke:#629b97,color:#184b4b,stroke-width:1.4px
+    classDef external fill:#f8faff,stroke:#839ac0,color:#233a60,stroke-width:1.4px
+    class Client,Local,Web external
+    class Server,Proxy boundary
+    class Evidence service
+    class Resolve,Acquire work
+    class Store state

@@ -11,7 +11,7 @@ import { deterministicRequestKey } from "../core/request-key.js";
 import type { InvestigationRef } from "../core/ids.js";
 import type { ResolvedSource } from "../sources/types.js";
 import { verifyPinnedLocalVideo } from "../sources/local.js";
-import { Ffmpeg } from "../subprocess/ffmpeg.js";
+import { Ffmpeg, type SelectedFrameTimestamp } from "../subprocess/ffmpeg.js";
 import { Ffprobe } from "../subprocess/ffprobe.js";
 import { collectBinaryVersions } from "../subprocess/versions.js";
 import { BlobStore } from "../store/blob-store.js";
@@ -682,10 +682,17 @@ export class FrameAcquirer {
         frameIndex: number,
       ): Promise<void> => {
         const output = path.join(working, `frame-${outputIndex}.jpg`);
+        let selectedFrame: SelectedFrameTimestamp | undefined;
         const cropGeometry = await measureDiagnosticAsync(
           trace,
           "ffmpegExactFrameExtractionMs",
-          () => ffmpeg.extractJpeg(media.path, media.seekMs, output, signal, crop),
+          () => ffmpeg.extractJpeg(media.path, media.seekMs, output, signal, crop, (selected) => {
+            const presentationTimeMs = selected.presentationTimeMs + (media.parent
+              ? media.parent.startMs! + media.coverage!.containerStartSeconds * 1000 : 0);
+            if (Number.isFinite(presentationTimeMs) && presentationTimeMs >= 0 && presentationTimeMs <= Number.MAX_SAFE_INTEGER) {
+              selectedFrame = { ...selected, presentationTimeMs };
+            }
+          }),
           frameIndex,
         );
         await measureDiagnosticAsync(
@@ -729,6 +736,7 @@ export class FrameAcquirer {
             urmaVersion: URMA_VERSION,
             ...versions,
             transportArtifactId: media.parent?.artifactId ?? null,
+            ...(selectedFrame ? { selectedFrame: { ...selectedFrame, timeline: "source" } } : {}),
             ...(cropGeometry ? { crop: cropGeometry } : {}),
           },
           createdAt: new Date().toISOString(),

@@ -96,6 +96,34 @@ test("generic direct MP4 resolution uses the local Safe Proxy end to end", async
   );
 });
 
+for (const failure of ["missing", "range-rejected", "truncated", "private-redirect"] as const) {
+  test(`progressive remote extraction fails closed on ${failure}`, { timeout: 15000 }, async (t) => {
+    const server = createServer((_request, response) => {
+      if (failure === "private-redirect") {
+        response.writeHead(302, { location: "http://127.0.0.1/private.mp4" }); response.end();
+      } else if (failure === "truncated") {
+        response.writeHead(206, { "content-range": "bytes 0-31/100000", "content-length": "32", "content-type": "video/mp4" });
+        response.end(Buffer.alloc(32));
+      } else { response.writeHead(failure === "missing" ? 404 : 416); response.end(); }
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const address = server.address(); assert(address && typeof address !== "string");
+    const proxy = new SafeProxy({ lookup: async (hostname) => {
+      assert.equal(hostname, "public.example.test"); return [{ address: "93.184.216.34", family: 4 }];
+    }, dial: (ip, _port, family) => {
+      assert.equal(ip, "93.184.216.34"); return connect({ host: "127.0.0.1", port: address.port, family });
+    } });
+    const directory = await mkdtemp(path.join(os.tmpdir(), "urma-remote-failure-"));
+    t.after(async () => { await proxy.close(); server.closeAllConnections(); await new Promise<void>((resolve) => server.close(() => resolve())); await rm(directory, { recursive: true, force: true }); });
+    const config = loadConfig({ URMA_DATA_DIR: directory });
+    let selected = false;
+    await assert.rejects(new Ffmpeg({ ...config, limits: { ...config.limits, mediaTimeoutMs: 5000 } }, { safeProxy: proxy })
+      .extractJpeg("http://public.example.test/video.mp4", 500, path.join(directory, "frame.jpg"), undefined, undefined, () => { selected = true; }));
+    assert.equal(selected, false);
+    assert(proxy.logs.every((entry) => entry.address === "93.184.216.34" || entry.outcome !== "connected"));
+  });
+}
+
 test("remote ffprobe and ffmpeg use the same Safe Proxy and restrictive profile", async (t) => {
   const bytes = await readFile(path.resolve("tests/fixtures/sample-video.mp4"));
   const fixture = await listenFixture(bytes);

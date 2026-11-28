@@ -164,8 +164,9 @@ jobs:
           import { appendFileSync, readFileSync } from "node:fs";
           import path from "node:path";
 
-          const entries = JSON.parse(readFileSync(process.env.PACK_JSON, "utf8"));
-          if (!Array.isArray(entries) || entries.length !== 1 || typeof entries[0]?.filename !== "string") {
+          const packed = JSON.parse(readFileSync(process.env.PACK_JSON, "utf8"));
+          const entries = Array.isArray(packed) ? packed : Object.values(packed ?? {});
+          if (entries.length !== 1 || typeof entries[0]?.filename !== "string") {
             throw new Error("pack command did not produce exactly one tarball");
           }
           const tarball = path.resolve(process.cwd(), entries[0].filename);
@@ -201,6 +202,7 @@ jobs:
           const required = [
             "package/package.json",
             "package/README.md",
+            "package/LICENSE",
             "package/launcher-v1.mjs",
             "package/dist/src/cli/main.js",
             "package/assets/urma-logo.png",
@@ -208,12 +210,10 @@ jobs:
           for (const file of required) {
             if (!files.has(file)) throw new Error(`Packed artifact is missing ${file}`);
           }
-          if (files.has("package/assets/urma-banner.png")) {
-            throw new Error("Packed artifact contains the documentation banner");
-          }
-          for (const prefix of ["package/src/", "package/tests/", "package/compat/", "package/scripts/", "package/docs/"]) {
-            if ([...files].some((file) => file.startsWith(prefix))) {
-              throw new Error(`Packed artifact contains excluded path ${prefix}`);
+          const rootFiles = new Set(required);
+          for (const file of files) {
+            if (!rootFiles.has(file) && !/^package\/dist\/src\/.+\.(?:js|d\.ts)$/u.test(file)) {
+              throw new Error(`Packed artifact contains unexpected file ${file}`);
             }
           }
           const packageRoot = path.join(process.env.AUDIT_ROOT, "package");

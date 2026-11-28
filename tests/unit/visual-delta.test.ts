@@ -5,11 +5,24 @@ import { analysisDimensions, analyzeVisualDelta } from "../../src/core/visual-de
 test("analysis dimensions fit displayed geometry with a bounded and explicit 4px rounding error", () => {
   assert.deepEqual(analysisDimensions(1920, 1080), { width: 256, height: 144, aspectRatioError: 0 });
   const portrait = analysisDimensions(1920, 1080, 1, 90);
-  assert.equal(portrait.width, 72); assert.equal(portrait.height, 128);
+  assert.equal(portrait.width, 76); assert.equal(portrait.height, 136);
   assert(portrait.aspectRatioError < .02);
   assert.deepEqual(analysisDimensions(640, 480, 4 / 3), analysisDimensions(1920, 1080));
   assert.throws(() => analysisDimensions(2, 10000), /aspect ratio/u);
   assert.throws(() => analysisDimensions(100, 100, 1, 45), /rotation/u);
+});
+
+test("analysis maximizes area within 1% before chasing exact unusual aspect ratios", () => {
+  for (const args of [[3440, 1440], [853, 480], [1920, 1080, 1, 90], [720, 576, 16 / 15]]) {
+    const [width, height, sar = 1, rotation = 0] = args as [number, number, number?, number?];
+    const selected = analysisDimensions(width, height, sar, rotation);
+    const targetRatio = rotation ? height / (width * sar) : width * sar / height;
+    assert(selected.aspectRatioError <= .01);
+    for (let h = 4; h <= 144; h += 4) for (let w = 4; w <= 256; w += 4) {
+      if (Math.abs(w / h / targetRatio - 1) <= .01) assert(w * h <= selected.width * selected.height);
+    }
+  }
+  assert.deepEqual(analysisDimensions(3440, 1440), { width: 256, height: 108, aspectRatioError: Math.abs(256 / 108 / (3440 / 1440) - 1) });
 });
 
 test("scattered changes remain separate; strong tiny UI events survive conservative filtering", () => {

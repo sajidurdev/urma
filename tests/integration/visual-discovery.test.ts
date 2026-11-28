@@ -16,6 +16,8 @@ import { parseVideoStreamCoverage, serializeVideoPtsCoverage } from "../../src/a
 import { Ffprobe } from "../../src/subprocess/ffprobe.js";
 import type { ResolvedSource } from "../../src/sources/types.js";
 import { putTestSource } from "../support/source-fixture.js";
+import { exactFrameRequestKey } from "../../src/acquisition/frames.js";
+import { Ffmpeg } from "../../src/subprocess/ffmpeg.js";
 
 const timesMs = [0, 120, 500, 920, 960, 1400, 2200, 2600];
 async function fixture(t: test.TestContext, offset = 0, rotation = 0, sar = "1/1") {
@@ -69,7 +71,7 @@ for (const offset of [0, 7]) test(`non-keyframe transitions retain VFR timing wi
   assert.deepEqual(response.discovery.presentationTimesMs, timesMs);
   assert.equal(response.discovery.fineFrameCount, 8);
   assert.equal(response.discovery.semanticInterpretation, false);
-  assert.equal(response.discovery.provenance.selectedFramePtsAvailable, false);
+  assert.equal(response.discovery.provenance.selectedFramePtsAvailable, true);
   assert.equal(response.discovery.sourceRef, inspection.sourceRef);
   assert.equal(response.discovery.sourceRevision, inspection.source.snapshotRevision);
   assert.equal(response.discovery.scanSamplingGaps.timestampBasis, "decoded-presentation-floor-ms");
@@ -90,13 +92,156 @@ for (const offset of [0, 7]) test(`non-keyframe transitions retain VFR timing wi
   assert(limited.discovery.decodedAnalysisFrames <= 4);
   assert.equal(limited.discovery.frameLimitReached, true);
   assert.equal(limited.discovery.rangeLimited, true);
-  assert.deepEqual(limited.frames.map((frame) => frame.atMs), [920]);
+  assert.deepEqual(limited.frames.map((frame) => frame.atMs), []);
   t.diagnostic(`Known large-transition recall: ${response.frames.length}/2 with ${response.discovery.decodedAnalysisFrames} RGB frames; ${limited.frames.length}/2 with ${limited.discovery.decodedAnalysisFrames} RGB frames under the four-frame cap`);
-  assert(limited.discovery.scanSamplingGaps.largestGaps.some((gap) => gap.startMs === 920 && gap.endMs === inspection.source.durationMs));
+  assert.equal(limited.discovery.scanWindows?.length, 2);
+  assert(limited.discovery.unobservedIntervals?.some((gap) => gap.endMs - gap.startMs > 1000));
+  assert(limited.discovery.presentationTimesMs.at(-1)! > 2000);
   const scoped = structured(await client.callTool({ name: "get_frames", arguments: {
     ...args, request: { kind: "discover", startMs: 500, endMs: 2400, budget: 2, maxFrames: 24 },
   } }));
   assert.deepEqual(scoped.frames.map((frame) => frame.atMs), [920, 2200]);
+});
+
+test("JPEG selection retains fractional VFR PTS without rounding to request milliseconds", async (t) => {
+  const { app, directory } = await fixture(t);
+  const video = path.join(directory, "fractional.mp4");
+  await runChecked("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "testsrc=s=128x72:r=30:d=0.134",
+    "-frames:v", "4", "-vf", "settb=1/90000,setpts='if(eq(N,0),0,if(eq(N,1),3003,if(eq(N,2),10010,45045)))'",
+    "-fps_mode", "vfr", "-enc_time_base", "1/90000", "-c:v", "libx264", "-g", "999", "-bf", "0",
+    "-video_track_timescale", "90000", "-y", video], { timeoutMs: 30000 });
+  const inspection = await app.evidence.inspectVideo({ source: video });
+  const source = (await app.evidence.resolver.resolve(video)).source;
+  const frames = await app.evidence.frames.get(source, inspection.investigationRef, [34, 112]);
+  for (const [index, pts] of [10010, 45045].entries()) {
+    const selected = frames[index]!.artifact.producer.selectedFrame as { pts: string; timeBase: string; presentationTimeMs: number };
+    assert.equal(selected.pts, String(pts)); assert.equal(selected.timeBase, "1/90000");
+    assert(Math.abs(selected.presentationTimeMs - pts / 90) < 1e-9);
+  }
+});
+
+test("legacy cached JPEGs remain usable without inventing selected-frame timing", async (t) => {
+  const { app, video, inspection } = await fixture(t);
+  const source = (await app.evidence.resolver.resolve(video)).source;
+  const [frame] = await app.evidence.frames.get(source, inspection.investigationRef, [501]);
+  const producer = { ...frame!.artifact.producer }; delete producer.selectedFrame;
+  app.store.putArtifact({ ...frame!.artifact, producer }, { requestKey: exactFrameRequestKey(source, 501), operation: "frame" });
+  t.mock.method(Ffmpeg.prototype, "extractJpeg", async () => { throw new Error("Legacy canonical bytes must stay cached"); });
+  const result = await app.evidence.getFrames({ investigationRef: inspection.investigationRef, request: { kind: "points", timesMs: [501] } });
+  assert.equal(result.frames![0]!.selectedFrame, undefined);
+  assert.equal(result.frames![0]!.artifactId, frame!.artifact.artifactId);
+});
+
+test("bounded discovery reaches a brief tail transition across a minute-long GOP", async (t) => {
+  const { app, directory } = await fixture(t);
+  const video = path.join(directory, "minute.mp4");
+  await runChecked("ffmpeg", ["-v", "error", "-f", "lavfi", "-i",
+    "color=c=gray:s=128x72:r=30:d=60,drawbox=color=blue:t=fill:enable='between(t,59.7,59.8)'",
+    "-c:v", "libx264", "-crf", "0", "-g", "9999", "-sc_threshold", "0", "-bf", "0", "-y", video], { timeoutMs: 30_000 });
+  const inspection = await app.evidence.inspectVideo({ source: video });
+  const source = (await app.evidence.resolver.resolve(video)).source;
+  const request = { kind: "discover" as const, budget: 4, maxFrames: 120 };
+  const result = await app.evidence.discovery.get(source, inspection.investigationRef, request);
+  assert(result.decodedAnalysisFrames <= 120);
+  assert(result.presentationTimesMs.at(-1)! > 59_800, "tail must receive a share of the frame budget");
+  assert(result.candidates.some((candidate) => candidate.observedPresentationTimeMs >= 59_700));
+  assert(result.presentationTimesMs.some((time) => !Number.isInteger(time)), "retain fractional VFR/CFR PTS precision");
+  assert(result.scanWindows.reduce((sum, window) => sum + window.endMs - window.startMs, 0) <= result.maxScanMs + 1e-8);
+  const measured = [0, ...result.presentationTimesMs, source.durationMs];
+  assert.deepEqual(result.unobservedIntervals, measured.slice(0, -1).flatMap((startMs, index) =>
+    measured[index + 1]! > startMs ? [{ startMs, endMs: measured[index + 1]! }] : []));
+  assert.equal(app.evidence.state(inspection.investigationRef).evidence.exactVisualPoints.length, 0);
+  assert.deepEqual(await app.evidence.discovery.get(source, inspection.investigationRef, request), result);
+});
+
+test("discovery never invents a transition across disjoint sampled windows", async (t) => {
+  const { app, directory } = await fixture(t);
+  const video = path.join(directory, "unscanned-transition.mp4");
+  await runChecked("ffmpeg", ["-v", "error", "-f", "lavfi", "-i",
+    "color=c=gray:s=128x72:r=30:d=10,drawbox=color=blue:t=fill:enable='gte(t,5)'",
+    "-c:v", "libx264", "-g", "999", "-sc_threshold", "0", "-bf", "0", "-y", video], { timeoutMs: 30000 });
+  const inspection = await app.evidence.inspectVideo({ source: video });
+  const source = (await app.evidence.resolver.resolve(video)).source;
+  const result = await app.evidence.discovery.get(source, inspection.investigationRef,
+    { kind: "discover", budget: 2, maxFrames: 4, maxScanMs: 1000 });
+  assert.equal(result.scanWindows.length, 2);
+  assert.equal(result.candidateCount, 0);
+  assert(result.unobservedIntervals.some((gap) => gap.startMs < 5000 && gap.endMs > 5000));
+  assert(result.presentationTimesMs.at(-1)! > 9900);
+});
+
+test("a low average VFR rate does not exhaust a dense scoped scan at its start", async (t) => {
+  const { app, directory } = await fixture(t);
+  const video = path.join(directory, "dense-then-hold.mp4");
+  await runChecked("ffmpeg", ["-v", "error", "-f", "lavfi", "-i",
+    "color=c=gray:s=128x72:r=30:d=2.034,drawbox=color=blue:t=fill:enable='between(t,1.8,1.9)'",
+    "-frames:v", "61", "-vf", "settb=1/90000,setpts='if(lt(N,60),N*3000,1710000)'", "-fps_mode", "vfr",
+    "-enc_time_base", "1/90000", "-c:v", "libx264", "-g", "999", "-sc_threshold", "0", "-bf", "0",
+    "-video_track_timescale", "90000", "-y", video], { timeoutMs: 30000 });
+  const inspection = await app.evidence.inspectVideo({ source: video });
+  const source = (await app.evidence.resolver.resolve(video)).source;
+  const result = await app.evidence.discovery.get(source, inspection.investigationRef,
+    { kind: "discover", budget: 4, startMs: 0, endMs: 2000, maxFrames: 10 });
+  assert(result.decodedAnalysisFrames <= 10);
+  assert(result.presentationTimesMs.at(-1)! >= 1960);
+  assert(result.candidates.some((candidate) => candidate.requestedAtMs === 1933));
+});
+
+test("shared decoding preserves native PTS, scene scores and RGB bytes for each window", async (t) => {
+  const { app, video } = await fixture(t, 7);
+  const ffmpeg = new Ffmpeg(app.config);
+  const dimensions = { width: 128, height: 72, aspectRatioError: 0 };
+  const options = { scene: true, sceneThreshold: 10, timeoutMs: 5000 };
+  const windows = [
+    { startMs: 100, endMs: 600, maxFrames: 2 },
+    { startMs: 600, endMs: 800, maxFrames: 1 }, // No decoded frame in this interval.
+    { startMs: 900, endMs: 2500, maxFrames: 4 },
+  ];
+  const shared = await ffmpeg.rgbFrames(video, dimensions, { ...options, seekMs: 100, endMs: 2500, maxFrames: 7, windows });
+  const independent = [];
+  for (const window of windows) {
+    independent.push(...await ffmpeg.rgbFrames(video, dimensions,
+      { ...options, seekMs: window.startMs, endMs: window.endMs, maxFrames: window.maxFrames }));
+  }
+  assert.deepEqual(shared.map((frame) => frame.presentationTimeMs), [120, 500, 920, 960, 1400, 2200]);
+  assert.deepEqual(shared, independent);
+});
+
+for (const offset of [0, 7]) test(`JPEG selection reports decoded VFR identity independently of requests, origin ${offset}s`, async (t) => {
+  const { app, video, inspection } = await fixture(t, offset);
+  const source = (await app.evidence.resolver.resolve(video)).source;
+  const frames = await app.evidence.frames.get(source, inspection.investigationRef, [501, 601, 961, 0, 121]);
+  assert.deepEqual(frames.map((frame) => frame.atMs), [501, 601, 961, 0, 121]);
+  const selections = frames.map((frame) => frame.artifact.producer.selectedFrame as { presentationTimeMs: number; pts: string; timeBase: string } | undefined);
+  assert.deepEqual(selections.map((selected) => selected?.presentationTimeMs), [920, 920, 1400, 0, 500]);
+  assert(selections.every((selected) => selected && /^\d+$/u.test(selected.pts) && /^\d+\/\d+$/u.test(selected.timeBase)));
+  assert.equal(frames[0]!.artifact.artifactId, frames[1]!.artifact.artifactId, "equal pixels retain distinct selection provenance per request");
+  assert.equal(frames[3]!.artifact.artifactId, frames[4]!.artifact.artifactId, "repeated pixels can have different decoded PTS");
+  const cached = await app.evidence.frames.get(source, inspection.investigationRef, [961, 501]);
+  assert.deepEqual(cached.map((frame) => frame.artifact.producer.selectedFrame), [selections[2], selections[0]]);
+});
+
+test("unusual aspect ratio delta boxes map through a crop to displayed source coordinates", async (t) => {
+  const { app, directory } = await fixture(t);
+  const video = path.join(directory, "ultrawide.mp4");
+  await runChecked("ffmpeg", ["-v", "error", "-f", "lavfi", "-i",
+    "color=c=black:s=3440x1440:r=1:d=2,drawbox=x=2580:y=360:w=860:h=360:color=white:t=fill:enable='gte(t,1)'",
+    "-c:v", "libx264", "-crf", "0", "-y", video], { timeoutMs: 30000 });
+  const inspection = await app.evidence.inspectVideo({ source: video });
+  for (const crop of [undefined, { x: 50, y: 0, w: 50, h: 100 }]) {
+    const result = await app.evidence.getFrames({ investigationRef: inspection.investigationRef,
+      request: { kind: "points", timesMs: [0, 1000] }, diffHints: true, ...(crop ? { crop } : {}) });
+    const delta = result.diffHints!.comparisons[0]!.delta!;
+    assert(delta.analysis.aspectRatioError <= .01);
+    if (!crop) assert.deepEqual([delta.analysis.width, delta.analysis.height], [256, 108]);
+    const region = delta.regions[0]!;
+    const blockW = 400 / delta.analysis.width * (crop?.w ?? 100) / 100;
+    const blockH = 400 / delta.analysis.height * (crop?.h ?? 100) / 100;
+    assert(Math.abs(region.x - 75) <= blockW && Math.abs(region.y - 25) <= blockH, JSON.stringify(region));
+    assert(Math.abs(region.w - 25) <= 2 * blockW && Math.abs(region.h - 25) <= 2 * blockH, JSON.stringify(region));
+    assert(region.suggestedCrop!.x <= 75 && region.suggestedCrop!.y <= 25);
+    assert(region.suggestedCrop!.x + region.suggestedCrop!.w >= 100 - 1e-9);
+  }
 });
 
 test("diff hints retain scattered tiny UI events, reuse canonical RGB data, and map crop boxes to source coordinates", async (t) => {
@@ -202,9 +347,28 @@ test("cached remote sections map container-relative scan PTS back to source time
   assert.equal(result.provenance.transportArtifactId, blob.artifactId);
   assert.equal(result.sourceRef, sourceRef); assert.equal(result.sourceRevision, revision);
   assert.equal(app.evidence.state(investigationRef).evidence.exactVisualPoints.length, 0);
+  const limited = await app.evidence.discovery.get(source, investigationRef,
+    { kind: "discover", startMs: 8000, endMs: 10601, budget: 2, maxFrames: 4, maxScanMs: 2000 });
+  assert.equal(limited.scanWindows.length, 2);
+  assert(limited.decodedAnalysisFrames <= 4 && limited.presentationTimesMs.at(-1)! >= 10200);
+  assert.equal(limited.candidateCount, 0, "different colors across remote scan gaps are not confirmed transitions");
+
+  const failedSource = { ...source, revision: "remote-discovery-failure", snapshotRef: { sourceRef, revision: "remote-discovery-failure" } };
+  putTestSource(app.store, { sourceRef, kind: "remote", canonicalKey: "yP0axVHdP-U", revision: failedSource.revision,
+    title: "Partial cached remote section", durationMs: 12000, metadata: {} });
+  const failedRef = createInvestigationRef();
+  app.store.createInvestigation({ investigationRef: failedRef, sourceRef, sourceRevision: failedSource.revision, durationMs: 12000, createdAt: now, updatedAt: now });
+  app.store.putArtifact({ artifactId: blob.artifactId, sourceRef, sourceRevision: failedSource.revision,
+    kind: "media_section", role: "transport", mimeType: "video/mp4", sha256: blob.sha256,
+    byteSize: blob.byteSize, blobPath: blob.relativePath, startMs: 1000, endMs: 9000,
+    params: {}, producer: { version: "bounded-section", ...serializeVideoPtsCoverage(coverage) }, createdAt: now });
+  t.mock.method(app.evidence.frames.media, "reusableEvidence", async () => { throw new Error("A remote window failure must not escalate to a full download"); });
+  await assert.rejects(app.evidence.discovery.get(failedSource, failedRef,
+    { kind: "discover", startMs: 8000, endMs: 10601, budget: 2, maxFrames: 4, maxScanMs: 500 }), /Validated cached section must be reused/u);
+  assert.equal(app.evidence.state(failedRef).evidence.exactVisualPoints.length, 0);
 });
 
-test("keyframe scouting restricts a fine window but never returns an unconfirmed coarse transition", async (t) => {
+test("keyframe scouting preserves the fine interval and never returns an unconfirmed coarse transition", async (t) => {
   const { app, client, directory, video } = await fixture(t);
   const keyed = path.join(directory, "keyed.mp4");
   await runChecked("ffmpeg", ["-v", "error", "-i", video, "-c:v", "libx264", "-crf", "0", "-bf", "0",
@@ -216,7 +380,7 @@ test("keyframe scouting restricts a fine window but never returns an unconfirmed
   } }));
   assert(result.discovery.coarsePresentationTimesMs.length >= 2);
   assert(result.discovery.fineFrameCount >= 2);
-  assert.equal(result.discovery.rangeLimited, true);
+  assert.equal(result.discovery.rangeLimited, false);
   assert(result.discovery.candidates.length > 0);
   for (const candidate of result.discovery.candidates) {
     assert(result.discovery.presentationTimesMs.includes(candidate.observedPresentationTimeMs));

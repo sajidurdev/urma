@@ -28,12 +28,10 @@ node scripts/validate-metadata.mjs
 node --test scripts/tests/*.test.mjs
 ```
 
-For documentation changes, validate links and anchors, parse JSON examples,
-and check tool arguments against [`src/mcp/schemas.ts`](../src/mcp/schemas.ts),
-public fields against [`src/mcp/projection.ts`](../src/mcp/projection.ts), and
-settings against [`src/config.ts`](../src/config.ts). Keep the README for user
-setup, [TOOLS](../docs/TOOLS.md) for contracts, and [SECURITY](SECURITY.md) for
-trust boundaries. Finish with `git diff --check`.
+For documentation changes, check links and examples against current behavior.
+Keep setup in the README, tool contracts in the [tool reference](../docs/TOOLS.md),
+and trust boundaries in the [security policy](SECURITY.md). Finish with
+`git diff --check`.
 
 ## Prepare a change
 
@@ -55,13 +53,11 @@ investigations and saved evidence when adding optional features.
 - Investigations stay pinned to their snapshots. Pin local video/sidecar bytes;
   pin remote captions on first successful acquisition. Repair must preserve
   pinned content rather than silently substitute changed provider data.
-- Frame timestamps describe requests, not measured selected-frame timestamps.
-  Keep local container origins, caption timing, and remote section timing aligned.
-  Remote sections need validated format and timeline coverage. The time-zero
-  HLS exception must retain its first-frame equivalence and timing checks.
-- Count only returned evidence as observed. Cached or scan-only frames do not
-  close gaps. Preserve crops and nominal/requested/decoded timing distinctions;
-  sampling never proves continuous coverage.
+- Keep requested, nominal, and measured timestamps distinct. Verify that
+  acquired media covers the requested times, and keep captions and frames
+  aligned to the source timeline.
+- Count only returned evidence as observed. Preserve crop coordinates and
+  sampling gaps when presenting selected frames.
 - Panels, rulers, hints, and grouping are presentations or analysis. Keep
   canonical frames and every original observation/resource available. Grouping
   must not change evidence counts, gaps, authorization, or source identity.
@@ -72,8 +68,8 @@ investigations and saved evidence when adding optional features.
   Cancellation must clean up process trees and temporary files. Shared work
   stops only when its last observer detaches. Failed work cannot be recorded
   as a successful acquisition; earlier independently validated outputs may remain.
-- Keep schema compatibility explicit; do not silently reinterpret incompatible
-  stored data. Signed cadence cursors are process-local and restart-sensitive.
+- Preserve the meaning of saved data and the documented lifetime of continuation
+  tokens when changing schemas or tool responses.
 - Stage installations separately under one lock, verify them before activation,
   and replace the active selector atomically. Do not overwrite a running generation
   or add network acquisition to normal launcher startup.
@@ -84,16 +80,11 @@ adding a source, media format, or analysis option.
 
 ## Releases and pull requests
 
-The [CI workflow](workflows/ci.yml) tests supported Node versions. The
-[release workflow](workflows/release.yml) qualifies the packed artifact across
-six native targets and supported Node versions, runs compatibility gates, and
-publishes npm packages and GitHub Releases. Use those workflows; a local test run does
-not replace release qualification.
-
-Native tool pins live in [`src/distribution/manifest.ts`](../src/distribution/manifest.ts).
-When changing FFmpeg pins, check the [upstream retention policy](https://github.com/FFmpeg-Builds/FFmpeg-Builds#release-retention-policy).
-Leave package versions and publication to the owner or designated maintainers
-unless they request a version change.
+Use the [CI workflow](workflows/ci.yml) for supported runtimes and the
+[release workflow](workflows/release.yml) for package qualification and
+publication. When updating native tools, verify that the upstream artifacts
+will be available for future installations. Maintainers coordinate version
+changes and publication.
 
 Pull requests should explain the problem, resulting behavior, and validation.
 Include reproduction steps for fixes and state any check that failed or could

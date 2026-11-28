@@ -48,7 +48,7 @@ export type TargetReleaseManifest = Readonly<{
 // Pin month-end builds; BtbN retains them for two years.
 const BTBN_RELEASE = "autobuild-2026-10-31-12-59";
 const BTBN_VERSION = "N-128227-g4811625b5f";
-const YTDLP_VERSION = "2026.10.26";
+const YTDLP_VERSION = "2026.11.23";
 const YTDLP_NOTICE = `https://github.com/yt-dlp/yt-dlp/blob/${YTDLP_VERSION}/LICENSE`;
 const YTDLP_THIRD_PARTY_NOTICE = `https://github.com/yt-dlp/yt-dlp/blob/${YTDLP_VERSION}/THIRD_PARTY_LICENSES.txt`;
 
@@ -237,8 +237,8 @@ export const RELEASE_MANIFESTS: Readonly<Record<TargetPlatform, TargetReleaseMan
     standaloneYtDlp(
       "windows-x64",
       "yt-dlp_win.zip",
-      "fd51b212cf8380c7a52ee08c0d6be7f3c59b2f2c832eaf7b45acfae6eab57419",
-      23885596,
+      "824860984b96ca01de09f98f7bfd74ed7bbdce72a3340b51af8b9dc5ee037a5f",
+      23918721,
       "yt-dlp.exe",
     ),
   ),
@@ -250,8 +250,8 @@ export const RELEASE_MANIFESTS: Readonly<Record<TargetPlatform, TargetReleaseMan
     standaloneYtDlp(
       "windows-arm64",
       "yt-dlp_win_arm64.zip",
-      "5eaa4c61f3c09189f3a551bf1855c13aad61fb865cc33f06012a6c2dbe287a45",
-      23179217,
+      "289733d1c9be7b7be49f6eda99b1568a4a3bea3e56b047d2b9c57b8dc5eb66a4",
+      23193524,
       "yt-dlp_arm64.exe",
     ),
   ),
@@ -263,8 +263,8 @@ export const RELEASE_MANIFESTS: Readonly<Record<TargetPlatform, TargetReleaseMan
     standaloneYtDlp(
       "linux-x64-glibc",
       "yt-dlp_linux.zip",
-      "f34053415136e55073dd64ba5326d161ecc23ce0e98c081d8752867b37809450",
-      41236547,
+      "cc4a3aa98fb438a1dac04a6fb006fe57acbeed00fc12db9ec84e3036dbbe6ccb",
+      41243981,
       "yt-dlp_linux",
     ),
   ),
@@ -276,8 +276,8 @@ export const RELEASE_MANIFESTS: Readonly<Record<TargetPlatform, TargetReleaseMan
     standaloneYtDlp(
       "linux-arm64-glibc",
       "yt-dlp_linux_aarch64.zip",
-      "74708e707e8fa8177c8347e58152337edf320149cd7b225defd453f7cde47822",
-      40835009,
+      "e80b05e7e7ae5e2b7ff480937b51699c733563bfa5c185a19dfceadc4e6191bf",
+      40843663,
       "yt-dlp_linux_aarch64",
     ),
   ),
@@ -287,11 +287,11 @@ export const RELEASE_MANIFESTS: Readonly<Record<TargetPlatform, TargetReleaseMan
     macArtifact(
       "ffmpeg",
       "Martin Riedl",
-      "9.0.2",
-      "1789931006_9.0.2",
-      "https://ffmpeg.martin-riedl.de/download/macos/amd64/1789931006_9.0.2/ffmpeg.zip",
-      "7c6b4125b191cbf773832dc51f424cf2b6bb7da43007d1e066f95909e47cacd4",
-      33816391,
+      "9.1",
+      "1795212433_9.1",
+      "https://ffmpeg.martin-riedl.de/download/macos/amd64/1795212433_9.1/ffmpeg.zip",
+      "35b3d82cccc2c1d644d49d15f5e57eb913a08ef68f798042c90eecec62c51f1e",
+      34064287,
       "ffmpeg",
       ["https://ffmpeg.martin-riedl.de/"],
       "Martin Riedl signed Intel build; preserve upstream signature and release configuration",
@@ -299,11 +299,11 @@ export const RELEASE_MANIFESTS: Readonly<Record<TargetPlatform, TargetReleaseMan
     macArtifact(
       "ffprobe",
       "Martin Riedl",
-      "9.0.2",
-      "1789931006_9.0.2",
-      "https://ffmpeg.martin-riedl.de/download/macos/amd64/1789931006_9.0.2/ffprobe.zip",
-      "2322438ed2f6319a691291b247d09c69dcaa3a982460d1f269a7e1af335cfdfd",
-      33719233,
+      "9.1",
+      "1795212433_9.1",
+      "https://ffmpeg.martin-riedl.de/download/macos/amd64/1795212433_9.1/ffprobe.zip",
+      "41ca7b7cba7992e33f1da3f1bf54db8ec103a4d387b1bfac3162062e8b1074ad",
+      33959464,
       "ffprobe",
       ["https://ffmpeg.martin-riedl.de/"],
       "Martin Riedl signed Intel build; preserve upstream signature and release configuration",
@@ -311,8 +311,8 @@ export const RELEASE_MANIFESTS: Readonly<Record<TargetPlatform, TargetReleaseMan
     standaloneYtDlp(
       "macos-x64",
       "yt-dlp_macos.zip",
-      "20d98fa608998eff87d1d35a6e9fb65e4b874639a6cc89addc19da3becde3ef1",
-      54165284,
+      "43fc87fc581f64b48c366ce20b9cacb9c2949cc1ac4b9eca56fe25ac52dbb63b",
+      54175412,
       "yt-dlp_macos",
     ),
   ),
@@ -322,11 +322,11 @@ export const RELEASE_MANIFESTS: Readonly<Record<TargetPlatform, TargetReleaseMan
     macArtifact(
       "ffmpeg",
       "Martin Riedl",
-      "9.0.2",
-      "1789931890_9.0.2",
-      "https://ffmpeg.martin-riedl.de/download/macos/arm64/1789931890_9.0.2/ffmpeg.zip",
-      "c8ed4c4e6978a03c485edbfe4e0a5dc2380f8a30bba5150531b31b094492d924",
-      28395699,
+      "9.1",
+      "1795207104_9.1",
+      "https://ffmpeg.martin-riedl.de/download/macos/arm64/1795207104_9.1/ffmpeg.zip",
+      "1f66e9a690a7f1c9e60b012379f8869c11818d1797f45b21dbb2f2564ba61ae1",
+      28623086,
       "ffmpeg",
       ["https://ffmpeg.martin-riedl.de/"],
       "Martin Riedl signed Apple Silicon build; preserve upstream signature and release configuration",
@@ -334,11 +334,11 @@ export const RELEASE_MANIFESTS: Readonly<Record<TargetPlatform, TargetReleaseMan
     macArtifact(
       "ffprobe",
       "Martin Riedl",
-      "9.0.2",
-      "1789931890_9.0.2",
-      "https://ffmpeg.martin-riedl.de/download/macos/arm64/1789931890_9.0.2/ffprobe.zip",
-      "fcbe839537485eaee7a7a8bc5cbc0f90d53617e80943e8a5b2e31cb851197ea6",
-      28317701,
+      "9.1",
+      "1795207104_9.1",
+      "https://ffmpeg.martin-riedl.de/download/macos/arm64/1795207104_9.1/ffprobe.zip",
+      "6ef2df5f575042923a28537ab37adf936f28bf3e7b85de23a1447ed447ec1dbd",
+      28541295,
       "ffprobe",
       ["https://ffmpeg.martin-riedl.de/"],
       "Martin Riedl signed Apple Silicon build; preserve upstream signature and release configuration",
@@ -346,8 +346,8 @@ export const RELEASE_MANIFESTS: Readonly<Record<TargetPlatform, TargetReleaseMan
     standaloneYtDlp(
       "macos-arm64",
       "yt-dlp_macos.zip",
-      "20d98fa608998eff87d1d35a6e9fb65e4b874639a6cc89addc19da3becde3ef1",
-      54165284,
+      "43fc87fc581f64b48c366ce20b9cacb9c2949cc1ac4b9eca56fe25ac52dbb63b",
+      54175412,
       "yt-dlp_macos",
     ),
   ),

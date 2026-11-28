@@ -841,17 +841,29 @@ async function runMcpQualification(report, resultDir, launcher, environment, loc
       method: "tools/call",
       params: {
         name: "get_frames",
-        arguments: { investigationRef, presentation: "panel", request: { kind: "points", timesMs: [0] } },
+        arguments: { investigationRef, presentation: "panel", request: { kind: "points", timesMs: [0, 500] }, diffHints: true, deduplicate: true },
       },
     }), "MCP get_frames");
     const frameContent = asRecord(frames.structuredContent, "get_frames structured content");
     assert(Array.isArray(frames.content) && frames.content.some((item) => asRecord(item, "frame content").type === "resource_link"), "get_frames did not present a resource link");
     assert(frameContent.presentation === "panel" || Array.isArray(frameContent.frames) || Array.isArray(frameContent.cells), "get_frames returned an unexpected evidence shape");
+    const returnedFrames = frameContent.cells ?? frameContent.frames;
+    assert(returnedFrames.length === 2 && returnedFrames.every((frame) => Number.isFinite(frame.selectedFrame?.presentationTimeMs)), "native JPEG extraction omitted measured selected-frame PTS");
+    assert(frameContent.diffHints?.comparisons?.length === 1 && frameContent.deduplication?.inputFrameCount === 2, "native frame analysis omitted a comparison or observation");
+    const discovered = rpcResult(await session.request(6, {
+      jsonrpc: "2.0", id: 6, method: "tools/call", params: { name: "get_frames", arguments: {
+        investigationRef, request: { kind: "discover", budget: 2, maxFrames: 4 },
+      } },
+    }), "MCP bounded discovery");
+    const discovery = asRecord(asRecord(discovered.structuredContent, "discovery structured content").discovery, "discovery analysis");
+    assert(discovery.decodedAnalysisFrames <= 4 && discovery.scanWindows?.length === 2, "native discovery did not distribute its bounded frame budget");
+    assert(discovery.presentationTimesMs.at(-1) > 900 && discovery.unobservedIntervals?.length > 0, "native discovery omitted tail sampling or unobserved intervals");
     evidence.initialize = "passed";
     evidence.tools = names;
     evidence.inspectVideo = { status: "passed", investigationRef };
     evidence.overview = { status: "passed", actualCount: overviewContent.actualCount, artifact: overviewContent.artifact };
     evidence.frames = { status: "passed", presentation: frameContent.presentation ?? "individual" };
+    evidence.discovery = { status: "passed", decodedAnalysisFrames: discovery.decodedAnalysisFrames, scanWindows: discovery.scanWindows.length };
     report.mcp = evidence;
     report.evidenceOperation = "local inspect_video followed by get_overview and get_frames through the persistent launcher";
   } finally {
