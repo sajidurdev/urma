@@ -166,6 +166,27 @@ test("whole-range discovery localizes every persistent change in a minute-long r
   assert.deepEqual(await app.evidence.discovery.get(source, inspection.investigationRef, request), result);
 });
 
+test("changes late in a long recording keep their exact frame times", async (t) => {
+  const { app, directory } = await fixture(t);
+  const video = path.join(directory, "late.mp4");
+  // Past 100 s, FFmpeg 6.1 logs still-period times to the millisecond only.
+  await runChecked("ffmpeg", ["-v", "error", "-f", "lavfi", "-i",
+    "color=c=0x202830:s=320x180:r=30:d=130,drawbox=x=96:y=50:w=128:h=80:c=0xE0E0E0:t=fill:enable='gte(t,101.2345)'," +
+    "drawbox=x=224:y=12:w=80:h=20:c=0x30A050:t=fill:enable='gte(t,123.4567)'",
+    "-c:v", "libx264", "-g", "900", "-pix_fmt", "yuv420p", "-y", video], { timeoutMs: 60_000 });
+  const inspection = await app.evidence.inspectVideo({ source: video });
+  const result = await app.evidence.getFrames({ investigationRef: inspection.investigationRef,
+    request: { kind: "discover", budget: 2 } });
+  const discovery = result.discovery!;
+  assert.equal(discovery.survey.mode, "every-frame");
+  assert.deepEqual(discovery.survey.busyIntervals, []);
+  assert.deepEqual(discovery.candidates.map((candidate) => [candidate.requestedAtMs, candidate.exactFrame]),
+    [[101266, true], [123466, true]]);
+  // Frames 3038 and 3704 at 30 fps, to the microsecond.
+  assert.deepEqual(discovery.candidates.map((candidate) => Math.round(candidate.observedPresentationTimeMs * 1000)),
+    [101266667, 123466667]);
+});
+
 test("excluded regions mask a moving overlay from analysis without altering returned frames", async (t) => {
   const { app, directory } = await fixture(t);
   const video = path.join(directory, "webcam.mp4");

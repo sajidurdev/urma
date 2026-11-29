@@ -197,12 +197,12 @@ export class Ffmpeg {
       "[first_in]trim=end_frame=1[first]",
       // Branch caps bound still and change frames while the pass, and its samples, still cover the range.
       `[still_in]metadata=mode=select:key=lavfi.freezedetect.freeze_start${branchCap}[still]`,
-      `[change_in]metadata=mode=select:key=lavfi.freezedetect.freeze_end${branchCap}[change]`,
+      `[change_in]metadata=mode=select:key=lavfi.freezedetect.freeze_end${branchCap},metadata=mode=add:key=urma.change:value=1[change]`,
       ...(sampling ? [`[sample_in]select='isnan(prev_selected_t)+gte(t-prev_selected_t\\,${seconds(options.sampleStrideMs!)})',` +
         "metadata=mode=add:key=urma.sample:value=1[sample]"] : []),
       // Interleave orders the selections by timestamp into one microsecond-timebase stream; the
-      // print filter logs which emitted frames are samples.
-      `[first][still][change]${sampling ? "[sample]" : ""}interleave=n=${branches},` +
+      // print filters log the exact PTS of change and sample frames.
+      `[first][still][change]${sampling ? "[sample]" : ""}interleave=n=${branches},metadata@changes=mode=print:key=urma.change,` +
         `${sampling ? "metadata@samples=mode=print:key=urma.sample," : ""}showinfo[out]`,
     ].join(";");
     const result = await this.runner(this.config.ffmpeg, [
@@ -225,27 +225,36 @@ export class Ffmpeg {
     const stderr = result.stderr.toString("utf8");
     const frames = parseRgbFrames(result.stdout, stderr, width, height, options.maxFrames, true);
     const emitted = result.stdout.length / frameBytes;
-    const events = [...stderr.matchAll(/^\[freezedetect@detect @ [^\]]+\] lavfi\.freezedetect\.(freeze_start|freeze_end): (\d+(?:\.\d+)?)\s*$/gmu)];
-    // The print filter logs "frame:N pts:P" for each sample, in the interleaved microsecond timebase.
-    const samples = new Set([...stderr.matchAll(/^\[metadata@samples @ [^\]]+\] frame:\s*\d+\s+pts:\s*(\d+)\s/gmu)]
-      .map((match) => Number(match[1])));
-    const sampled = (frame: RgbFrame) => samples.has(Math.round(frame.presentationTimeMs * 1000));
+    // FFmpeg 6.1 logs this filter as "freezedetect", newer releases by its instance name.
+    const events = [...stderr.matchAll(/^\[freezedetect(?:@detect)? @ [^\]]+\] lavfi\.freezedetect\.(freeze_start|freeze_end): (\d+(?:\.\d+)?)\s*$/gmu)];
+    // A print filter logs "frame:N pts:P" for each marked frame, in the interleaved microsecond timebase.
+    const marked = (records: RegExp) => {
+      const pts = new Set([...stderr.matchAll(records)].map((match) => Number(match[1])));
+      return (frame: RgbFrame) => pts.has(Math.round(frame.presentationTimeMs * 1000));
+    };
+    const changed = marked(/^\[metadata@changes @ [^\]]+\] frame:\s*\d+\s+pts:\s*(\d+)\s/gmu);
+    const sampled = marked(/^\[metadata@samples @ [^\]]+\] frame:\s*\d+\s+pts:\s*(\d+)\s/gmu);
+    const classified = frames.map((frame, index) => ({ ...frame, sampled: sampled(frame),
+      kind: index === 0 ? "first" as const : changed(frame) ? "change" as const
+        : sampled(frame) ? "sample" as const : "still" as const }));
+    // FFmpeg 6.1 logs still bounds with six significant digits, so use the emitted frame's exact PTS.
+    const anchors = classified.filter((frame) => frame.kind === "first" || frame.kind === "change")
+      .map((frame) => frame.presentationTimeMs);
+    const exact = (ms: number) => {
+      const rounding = ms > 0 ? 0.5 * 10 ** (Math.floor(Math.log10(ms / 1000)) - 5) * 1000 : 0;
+      return anchors.find((anchor) => Math.abs(anchor - ms) <= rounding + 0.0015) ?? ms;
+    };
     const stills: { startMs: number; endMs: number | null }[] = [];
     for (const [, kind, value] of events) {
-      const ms = Number(value) * 1000;
+      const ms = exact(Number(value) * 1000);
       if (kind === "freeze_start") stills.push({ startMs: ms, endMs: null });
       else if (stills.at(-1)?.endMs === null) stills.at(-1)!.endMs = ms;
       else throw new UrmaError("MEDIA_INVALID", "Still-period records ended a period that never started");
     }
-    // freezedetect logs microsecond-rounded seconds; output PTS are microseconds after interleave.
-    const ends = stills.flatMap((still) => still.endMs === null ? [] : [still.endMs]);
     return {
-      frames: frames.map((frame, index) => ({ ...frame, sampled: sampled(frame),
-        kind: index === 0 ? "first" as const : ends.some((end) => Math.abs(end - frame.presentationTimeMs) <= 0.0015) ? "change" as const
-          : sampled(frame) ? "sample" as const : "still" as const })),
-      stills, emitted, complete: emitted < options.maxFrames,
-      changesCapped: options.branchCap !== undefined && frames.filter((frame, index) => index > 0 &&
-        ends.some((end) => Math.abs(end - frame.presentationTimeMs) <= 0.0015)).length >= options.branchCap,
+      frames: classified, stills, emitted, complete: emitted < options.maxFrames,
+      changesCapped: options.branchCap !== undefined &&
+        classified.filter((frame) => frame.kind === "change").length >= options.branchCap,
     };
   }
 

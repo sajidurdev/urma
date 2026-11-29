@@ -76,6 +76,7 @@ test("change analysis classifies still and change frames and merges a frame both
       "[Parsed_showinfo_9 @ 0x1] config in time_base: 1/1000000, frame_rate: 0/1",
       ...[["freeze_start", 0], ["freeze_end", 1], ["freeze_start", 1], ["freeze_end", 2]]
         .map(([key, value]) => `[freezedetect@detect @ 0x2] lavfi.freezedetect.${key}: ${value}`),
+      ...[1000000, 2000000].map((pts) => `[metadata@changes @ 0x4] frame:1    pts:${pts}   pts_time:${pts / 1e6}`),
       ...samplePts.map((pts) => `[metadata@samples @ 0x3] frame:1    pts:${pts}   pts_time:${pts / 1e6}`),
       ...output.pts.map((pts, n) =>
         `[Parsed_showinfo_9 @ 0x1] n:${String(n).padStart(4)} pts:${pts} pts_time:${pts / 1e6} fmt:rgb24 sar:1/1 s:8x4 i:P iskey:0`),
@@ -97,14 +98,15 @@ test("change analysis classifies still and change frames and merges a frame both
   assert.equal(result.changesCapped, false);
   const branchCapped = await ffmpeg.rgbChanges(file, dimensions, { ...options, branchCap: 2 });
   assert.match(graph, /freeze_start,select='lt\(selected_n\\,2\)'\[still\]/u, "still frames are capped per branch");
-  assert.match(graph, /freeze_end,select='lt\(selected_n\\,2\)'\[change\]/u, "change frames are capped per branch");
+  assert.match(graph, /freeze_end,select='lt\(selected_n\\,2\)',metadata=mode=add:key=urma\.change:value=1\[change\]/u,
+    "change frames are capped per branch");
   assert.equal(branchCapped.complete, true, "branch caps leave the pass running to the end of the range");
   assert.equal(branchCapped.changesCapped, true, "reaching the change cap means later changes went unlocalized");
   await assert.rejects(ffmpeg.rgbChanges(file, dimensions, { ...options, branchCap: 0 }), /Change analysis requires/u);
   samplePts = [66667];
   const sampled = await ffmpeg.rgbChanges(file, dimensions, { ...options, sampleStrideMs: 500 });
   assert.match(graph, /split=4\[.*\[sample_in\]select='isnan\(prev_selected_t\)\+gte\(t-prev_selected_t\\,0\.500000000\)',metadata=mode=add:key=urma\.sample:value=1\[sample\]/u);
-  assert.match(graph, /interleave=n=4,metadata@samples=mode=print:key=urma\.sample,showinfo/u);
+  assert.match(graph, /interleave=n=4,metadata@changes=mode=print:key=urma\.change,metadata@samples=mode=print:key=urma\.sample,showinfo/u);
   assert.deepEqual(sampled.frames.map((entry) => [entry.presentationTimeMs, entry.kind, entry.sampled]),
     [[0, "first", false], [66.667, "sample", true], [1000, "change", false], [2000, "change", false]]);
   samplePts = [];
@@ -112,6 +114,31 @@ test("change analysis classifies still and change frames and merges a frame both
   await assert.rejects(ffmpeg.rgbChanges(file, dimensions, options), /timestamps/u, "one timestamp cannot carry two different images");
   for (const invalid of [{ noise: 0 }, { minStillMs: 0 }, { maxFrames: 1 }, { masks: [{ x: 7, y: 0, width: 2, height: 1 }] }]) {
     await assert.rejects(ffmpeg.rgbChanges(file, dimensions, { ...options, ...invalid }), /Change analysis requires/u);
+  }
+});
+
+test("still bounds are read from both FFmpeg label styles and take the emitted frame's exact time", async (t) => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "urma-rgb-labels-"));
+  t.after(async () => { await rm(directory, { recursive: true, force: true }); });
+  const file = path.join(directory, "input.mp4"); await writeFile(file, "fixture input");
+  const pts = [0, 123466667];
+  // FFmpeg 6.1 names the detector by filter and logs six significant digits; newer releases do neither.
+  for (const [label, logged] of [["freezedetect", "123.467"], ["freezedetect@detect", "123.466667"]]) {
+    const ffmpeg = new Ffmpeg(loadConfig({}), null, async (executable, args) => ({
+      executable, args, code: 0, wallMs: 1, stdout: Buffer.concat([Buffer.alloc(96, 1), Buffer.alloc(96, 2)]),
+      stderr: Buffer.from([
+        "[Parsed_showinfo_9 @ 0x1] config in time_base: 1/1000000, frame_rate: 0/1",
+        `[${label} @ 0x2] lavfi.freezedetect.freeze_start: 0`,
+        `[${label} @ 0x2] lavfi.freezedetect.freeze_end: ${logged}`,
+        `[${label} @ 0x2] lavfi.freezedetect.freeze_start: ${logged}`,
+        `[metadata@changes @ 0x4] frame:1    pts:${pts[1]} pts_time:${logged}`,
+        ...pts.map((value, n) => `[Parsed_showinfo_9 @ 0x1] n:   ${n} pts:${value} pts_time:${value / 1e6} fmt:rgb24 sar:1/1 s:8x4 i:P iskey:0`),
+      ].join("\n") + "\n"),
+    }));
+    const result = await ffmpeg.rgbChanges(file, { width: 8, height: 4, aspectRatioError: 0 },
+      { seekMs: 0, endMs: 130000, maxFrames: 8, timeoutMs: 2000, noise: .0005, minStillMs: 100 });
+    assert.deepEqual(result.frames.map((frame) => frame.kind), ["first", "change"], label);
+    assert.deepEqual(result.stills, [{ startMs: 0, endMs: 123466.667 }, { startMs: 123466.667, endMs: null }], label);
   }
 });
 
