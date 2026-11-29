@@ -856,14 +856,16 @@ async function runMcpQualification(report, resultDir, launcher, environment, loc
       } },
     }), "MCP bounded discovery");
     const discovery = asRecord(asRecord(discovered.structuredContent, "discovery structured content").discovery, "discovery analysis");
-    assert(discovery.decodedAnalysisFrames <= 4 && discovery.scanWindows?.length === 2, "native discovery did not distribute its bounded frame budget");
-    assert(discovery.presentationTimesMs.at(-1) > 900 && discovery.unobservedIntervals?.length > 0, "native discovery omitted tail sampling or unobserved intervals");
+    assert(discovery.decodedAnalysisFrames <= 4 && ["every-frame", "decoded-stride", "keyframes"].includes(discovery.survey?.mode),
+      "native discovery did not analyze within its bounded frame budget");
+    assert(discovery.survey.mode === "every-frame" ? Number.isFinite(discovery.survey.busyMs) : discovery.survey.samples >= 2 && Number.isFinite(discovery.survey.largestGapMs),
+      "native discovery omitted survey coverage");
     evidence.initialize = "passed";
     evidence.tools = names;
     evidence.inspectVideo = { status: "passed", investigationRef };
     evidence.overview = { status: "passed", actualCount: overviewContent.actualCount, artifact: overviewContent.artifact };
     evidence.frames = { status: "passed", presentation: frameContent.presentation ?? "individual" };
-    evidence.discovery = { status: "passed", decodedAnalysisFrames: discovery.decodedAnalysisFrames, scanWindows: discovery.scanWindows.length };
+    evidence.discovery = { status: "passed", decodedAnalysisFrames: discovery.decodedAnalysisFrames, surveyMode: discovery.survey.mode, surveySamples: discovery.survey.samples };
     report.mcp = evidence;
     report.evidenceOperation = "local inspect_video followed by get_overview and get_frames through the persistent launcher";
   } finally {

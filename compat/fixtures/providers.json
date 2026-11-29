@@ -142,7 +142,7 @@
       "https://www.loom.com/share/d97180be7d674f4fbf57744365457162",
       "https://www.loom.com/share/473fad25ebd24b5ea8091503253dfecf"
     ],
-    "notes": "Individual /share/ URL from Loom's embed SDK example."
+    "notes": "Individual /share/ URL from Loom's embed SDK example; the primary is progressive-only. The alternates are signed HLS, where exact frames require a complete copy because segments need the playlist query."
   },
   {
     "provider": "Streamable",

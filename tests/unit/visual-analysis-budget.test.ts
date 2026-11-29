@@ -44,28 +44,75 @@ test("RGB decoding enforces frame/byte/thread limits and rejects malformed or un
     assert.equal(args[args.indexOf("-max_pixels") + 1], "8388608");
     assert(args.includes("-copyts") && args.includes("-start_at_zero"));
     assert(!args.includes("-skip_frame"), "fine decoding never relies on keyframes");
-    assert.match(args[args.indexOf("-vf") + 1]!, /scdet=threshold=7/u);
+    assert.equal(args[args.indexOf("-vf") + 1], "scale=64:36:flags=area,setsar=1,format=rgb24,showinfo");
     return { executable, args, code: 0, wallMs: 1,
       stdout: Buffer.alloc(64 * 36 * 3 - (mode === "partial" ? 1 : 0)),
       stderr: Buffer.from(mode === "missing-pts" ? "" : "    title : [Parsed_showinfo_4] config in time_base: 1/10\n    title : [Parsed_showinfo_4] n: 0 pts: 0 pts_time:0 fmt:rgb24 sar:1/1 s:64x36 i:P iskey:1\n    title : [Parsed_metadata_3] lavfi.scd.score=99.000\n[Parsed_showinfo_4] config in time_base: 1/1000, frame_rate: 10/1\n[Parsed_metadata_3] lavfi.scd.score=11.000\n[Parsed_showinfo_4] n: 0 pts: 920 pts_time:0.92 fmt:rgb24 sar:1/1 s:64x36 i:P iskey:0 type:P\n"),
     };
   });
   const dimensions = { width: 64, height: 36, aspectRatioError: 0 };
-  const options = { seekMs: 0, endMs: 2000, maxFrames: 4, scene: true, sceneThreshold: 7, timeoutMs: 2000 };
+  const options = { seekMs: 0, endMs: 2000, maxFrames: 4, timeoutMs: 2000 };
   const result = await ffmpeg.rgbFrames(file, dimensions, options);
-  assert.equal(result[0]?.presentationTimeMs, 920); assert.equal(result[0]?.sceneScore, 11);
+  assert.equal(result[0]?.presentationTimeMs, 920);
   mode = "partial"; await assert.rejects(ffmpeg.rgbFrames(file, dimensions, options), /RGB output/u);
   mode = "missing-pts"; await assert.rejects(ffmpeg.rgbFrames(file, dimensions, options), /RGB output/u);
   await assert.rejects(ffmpeg.rgbFrames(file, dimensions, { ...options, maxFrames: 241 }), /1-240/u);
-  await assert.rejects(ffmpeg.rgbFrames(file, dimensions, { ...options, windows: [
-    { startMs: 0, endMs: 1000, maxFrames: 2 },
-    { startMs: 999, endMs: 2000, maxFrames: 2 },
-  ] }), /disjoint windows/u);
-  await assert.rejects(ffmpeg.rgbFrames(file, dimensions, { ...options, windows: [
-    { startMs: 0, endMs: 1000, maxFrames: 2 },
-    { startMs: 1000, endMs: 2000, maxFrames: 3 },
-  ] }), /frame budgets/u);
+  await assert.rejects(ffmpeg.rgbFrames(file, dimensions, { ...options, strideMs: 0 }), /positive stride/u);
+  await assert.rejects(ffmpeg.rgbFrames(file, dimensions, { ...options, strideMs: Number.NaN }), /positive stride/u);
   assert.equal(calls, 3, "malformed budgets cannot start a decoder");
+});
+
+test("change analysis classifies still and change frames and merges a frame both branches selected", async (t) => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "urma-rgb-changes-"));
+  t.after(async () => { await rm(directory, { recursive: true, force: true }); });
+  const file = path.join(directory, "input.mp4"); await writeFile(file, "fixture input");
+  const frame = (value: number) => Buffer.alloc(8 * 4 * 3, value);
+  let graph = "";
+  let samplePts: number[] = [];
+  let output = { frames: [frame(1), frame(1), frame(2), frame(2), frame(3)], pts: [0, 66667, 1000000, 1000000, 2000000] };
+  const ffmpeg = new Ffmpeg(loadConfig({}), null, async (executable, args) => {
+    graph = args[args.indexOf("-filter_complex") + 1]!;
+    const lines = [
+      "[Parsed_showinfo_9 @ 0x1] config in time_base: 1/1000000, frame_rate: 0/1",
+      ...[["freeze_start", 0], ["freeze_end", 1], ["freeze_start", 1], ["freeze_end", 2]]
+        .map(([key, value]) => `[freezedetect@detect @ 0x2] lavfi.freezedetect.${key}: ${value}`),
+      ...samplePts.map((pts) => `[metadata@samples @ 0x3] frame:1    pts:${pts}   pts_time:${pts / 1e6}`),
+      ...output.pts.map((pts, n) =>
+        `[Parsed_showinfo_9 @ 0x1] n:${String(n).padStart(4)} pts:${pts} pts_time:${pts / 1e6} fmt:rgb24 sar:1/1 s:8x4 i:P iskey:0`),
+    ];
+    return { executable, args, code: 0, wallMs: 1, stdout: Buffer.concat(output.frames), stderr: Buffer.from(lines.join("\n") + "\n") };
+  });
+  const dimensions = { width: 8, height: 4, aspectRatioError: 0 };
+  const options = { seekMs: 0, endMs: 3000, maxFrames: 8, timeoutMs: 2000, noise: .0005, minStillMs: 1,
+    masks: [{ x: 6, y: 0, width: 2, height: 4 }] };
+  const result = await ffmpeg.rgbChanges(file, dimensions, options);
+  assert.match(graph, /drawbox=x=6:y=0:w=2:h=4:color=black:t=fill,freezedetect@detect=n=0\.0005:d=0\.001000000,split=3\[/u,
+    "masks apply before the single detector");
+  assert.deepEqual(result.frames.map((entry) => [entry.presentationTimeMs, entry.kind]),
+    [[0, "first"], [66.667, "still"], [1000, "change"], [2000, "change"]]);
+  assert.deepEqual(result.stills, [{ startMs: 0, endMs: 1000 }, { startMs: 1000, endMs: 2000 }]);
+  assert.equal(result.complete, true);
+  const capped = await ffmpeg.rgbChanges(file, dimensions, { ...options, maxFrames: 5 });
+  assert.equal(capped.complete, false, "reaching the frame cap means later changes were not analyzed");
+  assert.equal(result.changesCapped, false);
+  const branchCapped = await ffmpeg.rgbChanges(file, dimensions, { ...options, branchCap: 2 });
+  assert.match(graph, /freeze_start,select='lt\(selected_n\\,2\)'\[still\]/u, "still frames are capped per branch");
+  assert.match(graph, /freeze_end,select='lt\(selected_n\\,2\)'\[change\]/u, "change frames are capped per branch");
+  assert.equal(branchCapped.complete, true, "branch caps leave the pass running to the end of the range");
+  assert.equal(branchCapped.changesCapped, true, "reaching the change cap means later changes went unlocalized");
+  await assert.rejects(ffmpeg.rgbChanges(file, dimensions, { ...options, branchCap: 0 }), /Change analysis requires/u);
+  samplePts = [66667];
+  const sampled = await ffmpeg.rgbChanges(file, dimensions, { ...options, sampleStrideMs: 500 });
+  assert.match(graph, /split=4\[.*\[sample_in\]select='isnan\(prev_selected_t\)\+gte\(t-prev_selected_t\\,0\.500000000\)',metadata=mode=add:key=urma\.sample:value=1\[sample\]/u);
+  assert.match(graph, /interleave=n=4,metadata@samples=mode=print:key=urma\.sample,showinfo/u);
+  assert.deepEqual(sampled.frames.map((entry) => [entry.presentationTimeMs, entry.kind, entry.sampled]),
+    [[0, "first", false], [66.667, "sample", true], [1000, "change", false], [2000, "change", false]]);
+  samplePts = [];
+  output = { frames: [frame(1), frame(2), frame(9)], pts: [0, 1000000, 1000000] };
+  await assert.rejects(ffmpeg.rgbChanges(file, dimensions, options), /timestamps/u, "one timestamp cannot carry two different images");
+  for (const invalid of [{ noise: 0 }, { minStillMs: 0 }, { maxFrames: 1 }, { masks: [{ x: 7, y: 0, width: 2, height: 1 }] }]) {
+    await assert.rejects(ffmpeg.rgbChanges(file, dimensions, { ...options, ...invalid }), /Change analysis requires/u);
+  }
 });
 
 test("analysis deadlines stop work and release the shared grouping/hints job slot", async () => {

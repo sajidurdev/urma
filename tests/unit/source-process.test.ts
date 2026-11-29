@@ -837,6 +837,29 @@ test("subprocess stderr is bounded and signed URLs are redacted", async () => {
   assert(!model.includes("private"));
   assert(model.includes("[local-path-redacted]"));
 });
+test("signed queries are redacted in relative references and long diagnostics", async () => {
+  const relative = redactText(
+    "ERROR: [generic] 1-30015.m4s?e=abc&upsig=secret&hdnts=exp: Unable to download webpage",
+  );
+  assert(!relative.includes("secret"));
+  assert(relative.includes("1-30015.m4s[query-redacted] Unable"));
+  await assert.rejects(
+    runChecked(process.execPath, [
+      "-e",
+      "process.stderr.write('https://cdn.example/s.m4s?pad=' + 'p'.repeat(5000) + '&k=secret'); process.exitCode = 1",
+    ]),
+    (error: UrmaError) =>
+      !error.message.includes("secret") &&
+      error.message.includes("[remote-url-redacted]"),
+  );
+});
+test("redaction stays linear on hostile diagnostics", () => {
+  const started = performance.now();
+  for (const unit of ["?", "a?", "?x-amz-", "?x-goog-"]) {
+    redactText(unit.repeat(Math.ceil(100_000 / unit.length)));
+  }
+  assert(performance.now() - started < 2_000);
+});
 test("configuration uses the platform path-list delimiter without a Deno setting", () => {
   const config = loadConfig({
     URMA_LOCAL_ROOTS: ["a", "b"].join(path.delimiter),
@@ -1157,4 +1180,46 @@ test("runProcess rejects FIFOs without waiting for a writer", {
       error instanceof UrmaError && error.code === "INVALID_SOURCE",
   );
   assert.ok(performance.now() - started < 1_000);
+});
+
+test("a lease records that yt-dlp requires the playlist query on segments", async () => {
+  const sourceRef = remoteSourceRef({ basis: "extractor", namespace: "loom", id: "fixture" });
+  const source = {
+    sourceRef,
+    revision: "v1:test:loom",
+    canonicalLocator: "https://www.loom.com/share/fixture",
+    identity: { basis: "extractor", namespace: "loom", id: "fixture" },
+  } as const;
+  const format = {
+    id: "hls", ext: "mp4", protocol: "m3u8_native", width: 320, height: 180,
+    fps: 30, videoCodec: "h264", audioCodec: "none", estimatedBytes: null,
+    rows: null, columns: null,
+  };
+  const leaseWith = async (extra: Record<string, unknown>) =>
+    await new YtDlp(
+      loadConfig({ URMA_YTDLP: "yt-dlp" }),
+      async (executable, args) => ({
+        executable,
+        args,
+        code: 0,
+        stdout: Buffer.from(JSON.stringify({
+          _type: "video",
+          id: "fixture",
+          extractor_key: "Loom",
+          formats: [{
+            format_id: "hls", ext: "mp4", protocol: "m3u8_native", width: 320,
+            height: 180, fps: 30, vcodec: "h264", acodec: "none",
+            url: "https://cdn.example.test/video.m3u8?Signature=fixture",
+            ...extra,
+          }],
+        })),
+        stderr: Buffer.alloc(0),
+        wallMs: 1,
+      }),
+      testRemoteContext,
+    ).lease(source, format);
+
+  const signed = await leaseWith({ extra_param_to_segment_url: "Signature=fixture" });
+  assert.equal(signed.segmentQuery, true);
+  assert.equal((await leaseWith({})).segmentQuery, undefined);
 });

@@ -1,13 +1,14 @@
 import { setImmediate } from "node:timers/promises";
 import type { UrmaConfig } from "../config.js";
-import { assertInterval, summarizeSamplingGaps } from "../core/coverage.js";
+import { assertInterval } from "../core/coverage.js";
 import { UrmaError } from "../core/errors.js";
+import { frameCropGeometry, validateFrameCrop, type FrameCrop } from "../core/frame-crop.js";
 import type { InvestigationRef } from "../core/ids.js";
 import { analyzeVisualDelta, type VisualDelta } from "../core/visual-delta.js";
 import { verifyPinnedLocalVideo } from "../sources/local.js";
 import type { ResolvedSource } from "../sources/types.js";
 import type { UrmaStore } from "../store/store.js";
-import { Ffmpeg, type RgbScanWindow } from "../subprocess/ffmpeg.js";
+import { Ffmpeg, type RgbFrame } from "../subprocess/ffmpeg.js";
 import { Ffprobe } from "../subprocess/ffprobe.js";
 import { collectBinaryVersions } from "../subprocess/versions.js";
 import { FrameAcquirer, mediaForGlobalTimestamp } from "./frames.js";
@@ -15,16 +16,49 @@ import { chooseFrameTransport } from "./transport-policy.js";
 import { parseStoredVideoCoverage } from "./video-timing.js";
 import { probedAnalysisDimensions, VisualAnalyzer } from "./visual-analysis.js";
 
-export const DISCOVERY_VERSION = "visual-transition-v1";
+export const DISCOVERY_VERSION = "visual-transition-v3";
 export type DiscoveryRequest = Readonly<{
   kind: "discover"; startMs?: number | undefined; endMs?: number | undefined;
-  budget: number; maxFrames?: number | undefined; maxScanMs?: number | undefined;
-  sceneThreshold?: number | undefined; minChangedRatio?: number | undefined;
-  keyframeAssist?: boolean | undefined;
+  budget: number; maxFrames?: number | undefined; minRegionRatio?: number | undefined;
+  keyframeAssist?: boolean | undefined; excludeRegions?: readonly FrameCrop[] | undefined;
 }>;
-type Candidate = Readonly<{
-  requestedAtMs: number; observedPresentationTimeMs: number; comparedFromPresentationTimeMs: number;
-  sceneScore: number; delta: VisualDelta;
+export const MAX_EXCLUDED_REGIONS = 8;
+/**
+ * Above this many decoded source pixels a sequential pass cannot finish in the analysis deadline.
+ * Decode speed depends heavily on content: on one thread, real YouTube 1080p60 h264 ran at about
+ * 1.4e9 px/s (5 s per minute) and synthetic static screens at about 4.7e9 px/s. Below this gate the
+ * pass is attempted with a time cap; slow content near the gate times out and falls back.
+ */
+export const SEQUENTIAL_SURVEY_PIXELS = 40_000_000_000;
+/** Longest range discovery downloads from a streamed source in one call. */
+export const MAX_STREAMED_RANGE_MS = 60_000;
+/** Time kept back from the every-frame pass so a sampled survey can still run if it times out. */
+const FALLBACK_RESERVE_MS = 5_000;
+/**
+ * Mean absolute difference (0-1) a frame may have from the start of its still period and still count
+ * as unchanged. Measured: ignores a moving mouse cursor and CRF 23 keyframe re-encoding; detects a
+ * 20x20 px control change in 1280x720.
+ */
+export const STILL_NOISE = 0.0005;
+/**
+ * A state must hold this long to count as still. Shorter holds belong to continuous change: uploads
+ * that repeat each frame of an animation (30 fps content at 60 fps) otherwise produce one change per
+ * frame. Measured on a real 60 fps screen recording: 611 changes at 1 ms, 39 at 100 ms.
+ */
+const MIN_STILL_MS = 100;
+/** Share of maxFrames the every-frame pass spends on evenly spaced samples for moving content. */
+const SAMPLE_SHARE = 4;
+/** Interior samples per refinement step: at least this many, up to MAX_REFINE_POINTS when budget allows. */
+const MIN_REFINE_POINTS = 2, MAX_REFINE_POINTS = 16;
+/** Stop starting refinement decodes this close to the analysis deadline and keep observed intervals. */
+const REFINE_RESERVE_MS = 3_000;
+type Transition = Readonly<{ before: RgbFrame; after: RgbFrame; exactFrame: boolean; delta: VisualDelta }>;
+type FallbackReason = "many-changes" | "mostly-changing" | "range-too-long" | "keyframes-requested";
+type Survey = Readonly<{
+  mode: "every-frame" | "decoded-stride" | "keyframes"; stillNoise: number | null;
+  samples: number | null; strideMs: number | null; largestGapMs: number | null;
+  busyIntervals: readonly { startMs: number; endMs: number }[] | null; busyMs: number | null;
+  flaggedIntervals: number; fallbackReason: FallbackReason | null; suggestedExcludeRegion: FrameCrop | null;
 }>;
 
 function frameRate(value: unknown): number {
@@ -39,20 +73,19 @@ export class DiscoveryAcquirer {
 
   async get(source: ResolvedSource, ref: InvestigationRef, request: DiscoveryRequest, signal?: AbortSignal) {
     const startMs = request.startMs ?? 0, endMs = request.endMs ?? source.durationMs;
-    const maxFrames = request.maxFrames ?? 120, maxScanMs = request.maxScanMs ?? 30_000;
-    const sceneThreshold = request.sceneThreshold ?? 10, minChangedRatio = request.minChangedRatio ?? .08;
+    const maxFrames = request.maxFrames ?? 240;
+    const minRegionRatio = request.minRegionRatio ?? .0002;
     try { assertInterval(startMs, endMs, source.durationMs); }
     catch (cause) { throw new UrmaError("INVALID_SOURCE", "Discovery requires a non-empty range within the source duration", { cause }); }
     if (!Number.isSafeInteger(request.budget) || request.budget < 1 || request.budget > 12 ||
       !Number.isSafeInteger(maxFrames) || maxFrames < 4 || maxFrames > 240 ||
-      !Number.isSafeInteger(maxScanMs) || maxScanMs < 1 || maxScanMs > 30_000 ||
-      !Number.isFinite(sceneThreshold) || sceneThreshold <= 0 || sceneThreshold > 100 ||
-      !Number.isFinite(minChangedRatio) || minChangedRatio <= 0 || minChangedRatio > 1 ||
-      (request.keyframeAssist !== undefined && typeof request.keyframeAssist !== "boolean")) {
-      throw new UrmaError("INVALID_SOURCE", "Discovery requires budget 1-12, maxFrames 4-240, maxScanMs 1-30000, sceneThreshold (0,100] and minChangedRatio (0,1]");
+      !Number.isFinite(minRegionRatio) || minRegionRatio <= 0 || minRegionRatio > 1 ||
+      (request.keyframeAssist !== undefined && typeof request.keyframeAssist !== "boolean") ||
+      (request.excludeRegions !== undefined && (!Array.isArray(request.excludeRegions) || request.excludeRegions.length > MAX_EXCLUDED_REGIONS))) {
+      throw new UrmaError("INVALID_SOURCE", "Discovery requires budget 1-12, maxFrames 4-240, minRegionRatio (0,1] and at most 8 excludeRegions");
     }
+    const excludedRegions = (request.excludeRegions ?? []).map(validateFrameCrop);
     let mediaPath: string, seekMs: number, sourceOffsetMs: number;
-    let transportArtifactId: string | null = null;
     const transportArtifactIds = new Set<string>();
     let availableEndMs = endMs;
     if (source.kind === "local") {
@@ -65,7 +98,7 @@ export class DiscoveryAcquirer {
       sourceOffsetMs = 0;
     } else {
       let selected: ReturnType<typeof mediaForGlobalTimestamp> = null;
-      const initialEndMs = Math.min(endMs, startMs + maxScanMs);
+      const initialEndMs = endMs;
       const cached = this.store.listArtifacts(source.sourceRef, source.revision).filter((artifact) =>
         (artifact.kind === "media_section" || artifact.kind === "evidence_media") && artifact.endMs !== null && artifact.endMs >= initialEndMs);
       for (const artifact of cached) {
@@ -76,7 +109,13 @@ export class DiscoveryAcquirer {
         if (selected) break;
       }
       if (!selected) {
-        const acquired = chooseFrameTransport(source).primary === "hls-bounded-section"
+        const streamed = chooseFrameTransport(source).primary === "hls-bounded-section";
+        // Every frame of the range is decoded, so a streamed source must download all of it; one
+        // section is bounded by URMA_MAX_TARGETED_MEDIA_BYTES. Refuse before downloading anything.
+        if (streamed && endMs - startMs > MAX_STREAMED_RANGE_MS) {
+          throw new UrmaError("INVALID_SOURCE", `Discovery on a streamed (HLS) source covers at most ${MAX_STREAMED_RANGE_MS / 1000} s per call; split ${startMs}-${endMs} ms into ranges of at most ${MAX_STREAMED_RANGE_MS} ms`);
+        }
+        const acquired = streamed
           ? await this.frames.media.section(source, ref, startMs, initialEndMs, signal)
           : await this.frames.media.reusableEvidence(source, ref, signal);
         selected = mediaForGlobalTimestamp(acquired.artifact, acquired.path, startMs, acquired.cacheHit);
@@ -84,136 +123,278 @@ export class DiscoveryAcquirer {
       if (!selected?.coverage || !selected.parent) throw new UrmaError("TARGETED_MEDIA_UNAVAILABLE", "Discovery media does not provide validated timing for the requested scan");
       mediaPath = selected.path; seekMs = selected.seekMs;
       sourceOffsetMs = selected.parent.startMs! + selected.coverage.containerStartSeconds * 1000;
-      transportArtifactId = selected.parent.artifactId;
-      transportArtifactIds.add(transportArtifactId);
+      transportArtifactIds.add(selected.parent.artifactId);
       availableEndMs = selected.parent.endMs!;
     }
     return await this.analyzer.withBudget(signal, async (budget) => {
       const probe = await new Ffprobe(this.config).inspect(mediaPath, budget.signal);
       const dimensions = probedAnalysisDimensions(probe);
+      // Excluded regions are masked in analysis frames only; returned JPEGs stay unaltered.
+      const masks = excludedRegions.map((region) => frameCropGeometry(region, dimensions.width, dimensions.height).pixels);
       const stream = (probe.streams as Record<string, unknown>[]).find((item) => item.codec_type === "video")!;
-      const fps = frameRate(stream.avg_frame_rate) || 30;
-      const nominalFps = frameRate(stream.r_frame_rate);
+      const fps = Math.max(frameRate(stream.avg_frame_rate), frameRate(stream.r_frame_rate)) || 30;
       const spanMs = endMs - startMs;
-      const expectedFrames = spanMs / 1000 * fps;
-      const totalFrames = Number(stream.nb_frames);
-      const wholeStreamFits = Number.isSafeInteger(totalFrames) && totalFrames > 0 && totalFrames <= maxFrames;
-      // Average rate can hide a dense VFR section. If one window would fit only
-      // at the average rate, reserve half its frames for a separate tail window.
-      const denseSectionPossible = spanMs > 1 && spanMs <= maxScanMs && expectedFrames <= maxFrames &&
-        !wholeStreamFits && spanMs / 1000 * nominalFps > maxFrames;
-      const windowCount = denseSectionPossible ? 2 : spanMs <= maxScanMs && (wholeStreamFits || expectedFrames <= maxFrames)
-        ? 1 : Math.min(spanMs, 8, Math.floor(maxFrames / 2), Math.max(2, Math.ceil(expectedFrames / maxFrames), Math.ceil(spanMs / maxScanMs)));
-      const windowFrames = Math.floor(maxFrames / windowCount);
-      const windowMs = Math.min(spanMs / windowCount, maxScanMs / windowCount, windowFrames / (denseSectionPossible ? nominalFps : fps) * 1000);
-      const windowStarts = Array.from({ length: windowCount }, (_, index) => {
-        if (windowCount === 1) return startMs;
-        return index === windowCount - 1 ? endMs - windowMs
-          : startMs + Math.floor((spanMs - windowMs) * index / (windowCount - 1));
-      });
-      const windows: RgbScanWindow[] = windowStarts.map((windowStart, index) => {
-        return { startMs: windowStart, endMs: index === windowCount - 1 ? endMs : Math.min(windowStarts[index + 1]!, windowStart + windowMs),
-          maxFrames: windowFrames + (index < maxFrames % windowCount ? 1 : 0) };
-      });
       const versions = await collectBinaryVersions(this.config, ["ffmpeg"], budget.signal);
       const ffmpeg = new Ffmpeg(this.config);
-      // Sequential decoding amortizes process startups and keyframe preroll on
-      // modest clips. Keep seeks for larger workloads and acquired sections.
-      const decodedPixelsEstimate = spanMs / 1000 * Math.max(fps, nominalFps) * Number(stream.width) * Number(stream.height);
-      const shared = source.kind === "local" && !request.keyframeAssist && windowCount > 1 && spanMs <= 60_000 &&
-        decodedPixelsEstimate <= 450_000_000
-        ? await ffmpeg.rgbFrames(mediaPath, dimensions, { seekMs, endMs, maxFrames, scene: true, sceneThreshold,
-          windows, timeoutMs: budget.remainingMs() }, budget.signal)
-        : null;
-      const scan = async (scanStart: number, scanEnd: number, count: number, keyframes: boolean) => {
-        let input = mediaPath, inputSeek = seekMs + scanStart - startMs, offset = sourceOffsetMs;
+      let decoded = 0;
+      // Map a source-time range onto the transport file that holds it.
+      const locate = async (scanStart: number, scanEnd: number) => {
         if (source.kind === "remote" && scanEnd > availableEndMs) {
           const acquired = await this.frames.media.section(source, ref, Math.floor(scanStart), Math.ceil(scanEnd), budget.signal);
           const selected = mediaForGlobalTimestamp(acquired.artifact, acquired.path, Math.floor(scanStart), acquired.cacheHit);
-          if (!selected?.coverage || !selected.parent) throw new UrmaError("TARGETED_MEDIA_UNAVAILABLE", "Discovery window lacks validated source timing");
-          input = selected.path; inputSeek = selected.seekMs + scanStart - Math.floor(scanStart);
-          offset = selected.parent.startMs! + selected.coverage.containerStartSeconds * 1000;
+          if (!selected?.coverage || !selected.parent) throw new UrmaError("TARGETED_MEDIA_UNAVAILABLE", "Discovery scan lacks validated source timing");
           transportArtifactIds.add(selected.parent.artifactId);
+          return { input: selected.path, inputSeek: selected.seekMs + scanStart - Math.floor(scanStart),
+            offset: selected.parent.startMs! + selected.coverage.containerStartSeconds * 1000 };
         }
-        const result = await ffmpeg.rgbFrames(input, dimensions, {
-          seekMs: inputSeek, endMs: inputSeek + scanEnd - scanStart,
-          maxFrames: count, keyframes, scene: true, sceneThreshold, timeoutMs: budget.remainingMs(),
-        }, budget.signal);
-        return { emittedCount: result.length, frames: result.map((frame) => ({ ...frame, presentationTimeMs: frame.presentationTimeMs + offset }))
-          .filter((frame) => frame.presentationTimeMs >= scanStart && frame.presentationTimeMs < scanEnd) };
+        return { input: mediaPath, inputSeek: seekMs + scanStart - startMs, offset: sourceOffsetMs };
       };
-      const coarseTimesMs: number[] = [];
-      let coarseFrameCount = 0;
-      // Keyframe scouting is advisory; it must not consume all fine coverage or narrow the requested range.
-      const fine: Awaited<ReturnType<typeof scan>>["frames"] = [];
-      const scanWindows = [];
-      let emittedCount = 0, frameLimitReached = false;
-      const candidates: Candidate[] = [];
-      const seen = new Set<number>();
-      const rank = (candidate: Candidate) => Math.max(candidate.sceneScore / 100, candidate.delta.changedPixelRatio);
-      let candidateCount = 0;
-      for (const window of windows) {
-        let coarseCount = 0;
-        if (request.keyframeAssist && window.maxFrames >= 4) {
-          const coarseResult = await scan(window.startMs, window.endMs, Math.min(Math.floor(24 / windowCount), Math.floor(window.maxFrames / 4)), true);
-          coarseCount = coarseResult.emittedCount;
-          coarseFrameCount += coarseCount;
-          coarseTimesMs.push(...coarseResult.frames.map((frame) => frame.presentationTimeMs));
-        }
-        const count = window.maxFrames - coarseCount;
-        const sharedFrames = shared?.filter((frame) => frame.presentationTimeMs >= window.startMs && frame.presentationTimeMs < window.endMs);
-        const result = sharedFrames ? { emittedCount: sharedFrames.length, frames: sharedFrames }
-          : await scan(window.startMs, window.endMs, count, false);
-        emittedCount += result.emittedCount;
-        frameLimitReached ||= result.emittedCount >= count;
-        const observed = result.frames;
-        fine.push(...observed);
-        scanWindows.push({ startMs: window.startMs, endMs: window.endMs, maxFrames: count,
-          emittedFrames: result.emittedCount, presentationTimesMs: observed.map((frame) => frame.presentationTimeMs) });
-        for (let index = 1; index < observed.length; index++) {
+      const inRange = <T extends RgbFrame>(frames: readonly T[], offset: number, lower: (time: number) => boolean, scanEnd: number): T[] =>
+        frames.map((frame) => ({ ...frame, presentationTimeMs: frame.presentationTimeMs + offset }))
+          .filter((frame) => lower(frame.presentationTimeMs) && frame.presentationTimeMs < scanEnd);
+      const scan = async (scanStart: number, scanEnd: number, count: number,
+        options: Readonly<{ strideMs?: number; keyframes?: boolean; afterMs?: number }> = {}) => {
+        const { input, inputSeek, offset } = await locate(scanStart, scanEnd);
+        const { afterMs, ...decode } = options;
+        // afterMs is an exclusive source-time bound; 0.5 µs keeps a frame exactly on it out despite decimal rounding.
+        const result = await ffmpeg.rgbFrames(input, dimensions, {
+          seekMs: inputSeek, endMs: inputSeek + scanEnd - scanStart, maxFrames: count,
+          timeoutMs: budget.remainingMs(), ...decode, ...(masks.length ? { masks } : {}),
+          ...(afterMs === undefined ? {} : { afterMs: inputSeek + afterMs - scanStart + 5e-4 }),
+        }, budget.signal);
+        decoded += result.length;
+        return { emitted: result.length, frames: inRange(result, offset,
+          (time) => afterMs === undefined ? time >= scanStart : time > afterMs, scanEnd) };
+      };
+      const compare = (before: RgbFrame, after: RgbFrame, exactFrame: boolean): Transition =>
+        ({ before, after, exactFrame, delta: analyzeVisualDelta(before.rgb, after.rgb, dimensions) });
+      const qualifies = (transition: Transition) => (transition.delta.regions[0]?.changedPixelRatio ?? 0) >= minRegionRatio;
+      const byRank = (a: Transition, b: Transition) => b.delta.changedPixelRatio - a.delta.changedPixelRatio ||
+        a.after.presentationTimeMs - b.after.presentationTimeMs;
+      const links = async (chain: readonly RgbFrame[], exact: (index: number) => boolean) => {
+        const found: Transition[] = [];
+        for (let index = 1; index < chain.length; index++) {
           budget.remainingMs();
-          const before = observed[index - 1]!, after = observed[index]!;
-          if (after.presentationTimeMs <= before.presentationTimeMs) throw new UrmaError("MEDIA_INVALID", "Discovery requires strictly increasing video presentation timestamps");
-          const delta = analyzeVisualDelta(before.rgb, after.rgb, dimensions);
-          const requestedAtMs = Math.floor(after.presentationTimeMs);
-          if ((after.sceneScore >= sceneThreshold || delta.changedPixelRatio >= minChangedRatio) && !seen.has(requestedAtMs)) {
-            seen.add(requestedAtMs); candidateCount++;
-            candidates.push({ requestedAtMs, observedPresentationTimeMs: after.presentationTimeMs,
-              comparedFromPresentationTimeMs: before.presentationTimeMs, sceneScore: after.sceneScore, delta });
-            candidates.sort((a, b) => rank(b) - rank(a) || a.observedPresentationTimeMs - b.observedPresentationTimeMs);
-            if (candidates.length > request.budget) candidates.pop();
-          }
+          const transition = compare(chain[index - 1]!, chain[index]!, exact(index));
+          if (qualifies(transition)) found.push(transition);
           await setImmediate();
         }
+        return found;
+      };
+
+      let survey: Survey;
+      let flagged: Transition[] = [];
+      let fallbackReason: FallbackReason | null = request.keyframeAssist ? "keyframes-requested" : null;
+      let suggestedExcludeRegion: FrameCrop | null = null;
+      const pixels = spanMs / 1000 * fps * Number(stream.width) * Number(stream.height);
+      if (!(pixels <= SEQUENTIAL_SURVEY_PIXELS)) fallbackReason ??= "range-too-long";
+
+      // Every-frame pass: one sequential decode compares each frame with the start of its still
+      // period, so a change is found at the first frame that shows it, however brief.
+      const passTimeoutMs = budget.remainingMs() - FALLBACK_RESERVE_MS;
+      if (passTimeoutMs < 1_000) fallbackReason ??= "range-too-long";
+      let pass: Awaited<ReturnType<Ffmpeg["rgbChanges"]>> | null = null;
+      let passOffset = 0;
+      let passSampleFrames: RgbFrame[] | null = null;
+      // The same pass also samples the range evenly, so moving content needs no second decode;
+      // a quarter of the budget stays free for refinement.
+      const passSamples = Math.max(2, Math.floor(maxFrames / SAMPLE_SHARE));
+      const passStrideMs = spanMs / passSamples;
+      if (fallbackReason === null) {
+        const cap = Math.max(2, maxFrames - passSamples);
+        // Still and change frames share what remains after samples, the first frame and a refinement reserve.
+        const branchCap = Math.max(1, Math.floor((maxFrames - 2 * passSamples - 2) / 2));
+        const { input, inputSeek, offset } = await locate(startMs, endMs);
+        passOffset = offset;
+        try {
+          pass = await ffmpeg.rgbChanges(input, dimensions, {
+            seekMs: inputSeek, endMs: inputSeek + spanMs, maxFrames: cap, timeoutMs: passTimeoutMs,
+            noise: STILL_NOISE, minStillMs: MIN_STILL_MS, sampleStrideMs: passStrideMs, branchCap, ...(masks.length ? { masks } : {}),
+          }, budget.signal);
+        } catch (error) {
+          // Only this pass's own time cap falls back; cancellation and the job deadline still fail the call.
+          if (!(error instanceof UrmaError && error.code === "MEDIA_ACQUISITION_TIMEOUT") || budget.signal.aborted) throw error;
+          budget.remainingMs();
+          fallbackReason = "range-too-long";
+        }
       }
-      candidates.sort((a, b) => a.requestedAtMs - b.requestedAtMs);
-      const presentationTimesMs = fine.map((frame) => frame.presentationTimeMs);
-      const gapSummary = summarizeSamplingGaps(startMs, endMs, presentationTimesMs.map(Math.floor), "requested");
-      const boundaries = [startMs, ...presentationTimesMs, endMs];
-      const unobservedIntervals = boundaries.slice(0, -1).flatMap((start, index) =>
-        boundaries[index + 1]! > start ? [{ startMs: start, endMs: boundaries[index + 1]! }] : []);
+      if (pass !== null) {
+        const offset = passOffset;
+        decoded += pass.emitted;
+        const frames = inRange(pass.frames, offset, (time) => time >= startMs, endMs);
+        // Each change is compared with a frame of the still period it ended, then becomes the reference
+        // for what follows until the next still period is confirmed.
+        const changes: Transition[] = [];
+        let reference: RgbFrame | null = null;
+        for (const frame of frames) {
+          if (frame.kind === "change" && reference) changes.push(compare(reference, frame, true));
+          reference = frame;
+          await setImmediate();
+        }
+        const stills = pass.stills.map((still) => ({ startMs: still.startMs + offset, endMs: still.endMs === null ? null : still.endMs + offset }));
+        const busy = busyIntervals(stills, frames[0]?.presentationTimeMs ?? startMs, endMs);
+        const busyMs = busy.reduce((sum, interval) => sum + interval.endMs - interval.startMs, 0);
+        if (!pass.complete || pass.changesCapped) {
+          fallbackReason = "many-changes";
+          suggestedExcludeRegion = persistentRegion(changes);
+          // A capped pass still decoded the whole range, so its samples cover it.
+          if (pass.complete) passSampleFrames = frames.filter((frame) => frame.sampled);
+        } else if (busyMs > spanMs / 2) {
+          fallbackReason = "mostly-changing";
+          suggestedExcludeRegion = persistentRegion(changes);
+          passSampleFrames = frames.filter((frame) => frame.sampled);
+        } else {
+          flagged = changes.filter(qualifies).sort(byRank);
+          survey = { mode: "every-frame", stillNoise: STILL_NOISE, samples: null, strideMs: null, largestGapMs: null,
+            busyIntervals: [...busy].sort((a, b) => (b.endMs - b.startMs) - (a.endMs - a.startMs) || a.startMs - b.startMs).slice(0, 5),
+            busyMs, flaggedIntervals: flagged.length, fallbackReason: null, suggestedExcludeRegion: persistentRegion(flagged) };
+        }
+      }
+
+      // Sampled fallback: survey the range at even intervals, then refine each difference.
+      if (fallbackReason !== null) {
+        const budgetLeft = maxFrames - decoded;
+        const surveyFrames = Math.max(2, Math.floor(budgetLeft / 2));
+        let strideMs = spanMs / surveyFrames;
+        let mode: "decoded-stride" | "keyframes" = fallbackReason === "range-too-long" || fallbackReason === "keyframes-requested"
+          ? "keyframes" : "decoded-stride";
+        let samples: RgbFrame[];
+        if (passSampleFrames !== null) {
+          // The completed every-frame pass already sampled the whole range.
+          samples = passSampleFrames;
+          strideMs = passStrideMs;
+        } else {
+          samples = (await scan(startMs, endMs, Math.min(surveyFrames, maxFrames - decoded), { strideMs, keyframes: mode === "keyframes" })).frames;
+          // Fewer than two keyframes cannot reveal a change; decode the range instead.
+          if (mode === "keyframes" && samples.length < 2 && maxFrames - decoded >= 2) {
+            mode = "decoded-stride";
+            samples = (await scan(startMs, endMs, Math.min(surveyFrames, maxFrames - decoded), { strideMs })).frames;
+          }
+        }
+        const edges = [startMs, ...samples.map((frame) => frame.presentationTimeMs), endMs];
+        flagged = (await links(samples, () => false)).sort(byRank);
+        survey = { mode, stillNoise: null, samples: samples.length, strideMs,
+          largestGapMs: edges.slice(1).reduce((largest, time, index) => Math.max(largest, time - edges[index]!), 0),
+          busyIntervals: null, busyMs: null, flaggedIntervals: flagged.length, fallbackReason, suggestedExcludeRegion };
+      }
+
+      // Refine: decode between differing samples until the change sits between adjacent decoded frames.
+      // An unrefined transition keeps the interval it was observed across; it is never moved to a guessed frame.
+      // Each decode costs a process start plus keyframe preroll, so spend the remaining
+      // frames on fewer, wider steps: about two rounds per pending change.
+      const refine = async (transition: Transition, pending: number): Promise<Transition[]> => {
+        const remaining = maxFrames - decoded;
+        if (transition.exactFrame || remaining < 1 || budget.remainingMs() < REFINE_RESERVE_MS) return [transition];
+        const from = transition.before.presentationTimeMs, to = transition.after.presentationTimeMs;
+        const share = Math.floor(remaining / (2 * pending));
+        const points = Math.min(remaining, Math.max(MIN_REFINE_POINTS, Math.min(MAX_REFINE_POINTS, share)));
+        const stride = (to - from) / (points + 1);
+        // Few expected frames: decode all of them. Otherwise split the interval into equal parts.
+        let dense = (to - from) / 1000 * fps - 1 <= points;
+        let interior = await scan(from, to, points, dense ? { afterMs: from } : { afterMs: from + stride * .999, strideMs: stride });
+        if (!dense && interior.frames.length === 0) {
+          dense = true;
+          interior = await scan(from, to, points, { afterMs: from });
+        }
+        // A full decode found no frame strictly between the two: they are adjacent.
+        if (interior.frames.length === 0) return [{ ...transition, exactFrame: true }];
+        const complete = dense && interior.emitted < points;
+        const chain = [transition.before, ...interior.frames, transition.after];
+        const found = await links(chain, (index) => dense && (index < chain.length - 1 || complete));
+        // A change spread across the interval (a fade or scroll) keeps its observed interval.
+        if (found.length === 0) return [transition];
+        // Follow only the dominant change: in continuously changing content every part qualifies,
+        // and following each would spend the whole budget on one interval.
+        return await refine(found.sort(byRank)[0]!, pending);
+      };
+      const selected = flagged.slice(0, request.budget);
+      const refined: Transition[] = [];
+      for (const [index, transition] of selected.entries()) refined.push(...await refine(transition, selected.length - index));
+      const seen = new Set<number>();
+      const unique = refined.sort(byRank).filter((transition) => {
+        const key = Math.floor(transition.after.presentationTimeMs);
+        return seen.has(key) ? false : (seen.add(key), true);
+      });
+      const kept = unique.slice(0, request.budget).sort((a, b) => a.after.presentationTimeMs - b.after.presentationTimeMs);
+      const candidateCount = flagged.length - selected.length + unique.length;
       const result = {
-        policy: DISCOVERY_VERSION, sourceRef: source.sourceRef, sourceRevision: source.revision,
+        policy: DISCOVERY_VERSION,
         semanticInterpretation: false as const, continuousObservation: false as const,
         coordinateSpace: "individual-displayed-source" as const,
-        interval: { startMs, endMs }, scanInterval: { startMs, endMs }, scanWindows, unobservedIntervals,
-        analysis: dimensions, budget: request.budget, maxFrames, maxScanMs,
-        decodedAnalysisFrames: coarseFrameCount + emittedCount, fineFrameCount: fine.length,
-        keyframeAssisted: request.keyframeAssist === true, coarsePresentationTimesMs: coarseTimesMs,
-        presentationTimesMs, candidateCount, omittedCandidateCount: candidateCount - candidates.length,
-        candidates, frameLimitReached,
-        rangeLimited: windowCount > 1 || frameLimitReached,
-        scanSamplingGaps: { ...gapSummary, timestampBasis: "decoded-presentation-floor-ms" as const },
-        provenance: { method: "ffmpeg-rgb24-scdet" as const, transportArtifactId, transportArtifactIds: [...transportArtifactIds], ffmpegVersion: versions.ffmpegVersion,
-          timeline: "container-origin-relative" as const, ffmpegSceneThreshold: sceneThreshold,
-          minChangedRatio, decoderThreads: 1 as const, maxInputPixels: 8388608,
-          maxWallMs: Math.min(15_000, this.config.limits.mediaTimeoutMs),
+        interval: { startMs, endMs }, analysis: dimensions,
+        minRegionRatio, excludedRegions,
+        budget: request.budget, maxFrames, decodedAnalysisFrames: decoded,
+        survey: survey!,
+        candidateCount, omittedCandidateCount: candidateCount - kept.length,
+        candidates: kept.map((transition) => {
+          const region = transition.delta.regions[0];
+          return {
+            requestedAtMs: Math.floor(transition.after.presentationTimeMs),
+            observedPresentationTimeMs: transition.after.presentationTimeMs,
+            comparedFromPresentationTimeMs: transition.before.presentationTimeMs,
+            exactFrame: transition.exactFrame,
+            changedPixelRatio: transition.delta.changedPixelRatio,
+            largestRegion: region ? { x: region.x, y: region.y, w: region.w, h: region.h,
+              changedPixelRatio: region.changedPixelRatio, suggestedCrop: region.suggestedCrop! } : null,
+          };
+        }),
+        provenance: { method: "ffmpeg-rgb24-freezedetect" as const, transportArtifactIds: [...transportArtifactIds],
+          ffmpegVersion: versions.ffmpegVersion, timeline: "container-origin-relative" as const,
           selectedFramePtsAvailable: false as boolean },
       };
       if (Buffer.byteLength(JSON.stringify(result)) > 128 * 1024) throw new UrmaError("OUTPUT_LIMIT_EXCEEDED", "Discovery hints exceed the 128 KiB analysis payload budget; lower the candidate budget");
       return result;
     });
   }
+}
+
+/** Spans not covered by a still period: changes there were continuous and are not localized. */
+function busyIntervals(stills: readonly { startMs: number; endMs: number | null }[], firstMs: number, endMs: number) {
+  const busy: { startMs: number; endMs: number }[] = [];
+  let cursor = firstMs;
+  for (const still of stills) {
+    // Timestamps are logged to the microsecond; ignore sub-millisecond rounding between periods.
+    if (still.startMs - cursor > 1) busy.push({ startMs: cursor, endMs: still.startMs });
+    cursor = still.endMs ?? endMs;
+  }
+  if (endMs - cursor > 1) busy.push({ startMs: cursor, endMs });
+  return busy;
+}
+
+/**
+ * A small area that most change events touch, such as a webcam overlay or clock, as a hint the
+ * caller may pass back in excludeRegions. Nothing is excluded automatically.
+ */
+function persistentRegion(changes: readonly Transition[]): FrameCrop | null {
+  const columns = 16, rows = 9;
+  if (changes.length < 8) return null;
+  const counts = new Uint16Array(columns * rows);
+  for (const change of changes) {
+    for (const region of change.delta.regions) {
+      const left = Math.floor(region.x / 100 * columns), right = Math.min(columns, Math.ceil((region.x + region.w) / 100 * columns));
+      const top = Math.floor(region.y / 100 * rows), bottom = Math.min(rows, Math.ceil((region.y + region.h) / 100 * rows));
+      for (let y = top; y < bottom; y++) for (let x = left; x < right; x++) counts[y * columns + x]!++;
+    }
+  }
+  let left = columns, right = 0, top = rows, bottom = 0;
+  counts.forEach((count, cell) => {
+    if (count < changes.length * .6) return;
+    const x = cell % columns, y = Math.floor(cell / columns);
+    left = Math.min(left, x); right = Math.max(right, x + 1); top = Math.min(top, y); bottom = Math.max(bottom, y + 1);
+  });
+  if (right <= left) return null;
+  // Grow the hint to the full padded extent of every change region touching those cells.
+  const core = { x0: left / columns * 100, y0: top / rows * 100, x1: right / columns * 100, y1: bottom / rows * 100 };
+  let x0 = core.x0, y0 = core.y0, x1 = core.x1, y1 = core.y1;
+  for (const change of changes) for (const region of change.delta.regions) {
+    const box = region.suggestedCrop ?? region;
+    if (box.x < core.x1 && box.x + box.w > core.x0 && box.y < core.y1 && box.y + box.h > core.y0) {
+      x0 = Math.min(x0, box.x); y0 = Math.min(y0, box.y); x1 = Math.max(x1, box.x + box.w); y1 = Math.max(y1, box.y + box.h);
+    }
+  }
+  x0 = Math.max(0, x0); y0 = Math.max(0, y0); x1 = Math.min(100, x1); y1 = Math.min(100, y1);
+  if ((x1 - x0) * (y1 - y0) > 2500) return null;
+  return { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
 }
 
 export type DiscoveryResult = Awaited<ReturnType<DiscoveryAcquirer["get"]>>;

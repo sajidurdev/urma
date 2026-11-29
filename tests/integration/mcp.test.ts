@@ -166,8 +166,8 @@ test("MCP v2 exposes exactly five bounded tools and investigation-scoped artifac
       "e7b290b78d8df5c52d1689af0273c2d7a88fbdf6cdfd9e9d1190d8c422d96c67",
     ],
     get_frames: [
-      "006d48d729de032114e630f7de734cb0767d7b6b3810af249ba60d71780e3729",
-      "56119d8de9b53703abecb7ae5996e4567d07d5ff960a961a9dd6bc3ec3d383a6",
+      "ceebb1ae5f3f3b431374bec44df3e06e57be6c478f75f6b0c99f3a319e2c4a22",
+      "4ca728905487271c2db0d1bed257c8174a244623e9bc5b547e29fd9c8186b21b",
     ],
   } as const;
   for (const tool of tools.tools) {
@@ -258,6 +258,17 @@ test("MCP v2 exposes exactly five bounded tools and investigation-scoped artifac
     JSON.parse((unsupported.content[0] as { text: string }).text).code,
     "UNSUPPORTED_SOURCE",
   );
+  for (const [option, value] of [["maxScanMs", 5000], ["sceneThreshold", 10], ["minChangedRatio", 0.08]] as const) {
+    const removed = await client.callTool({
+      name: "get_frames",
+      arguments: {
+        investigationRef: `urma:investigation:${"0".repeat(32)}`,
+        request: { kind: "discover", budget: 1, [option]: value },
+      },
+    });
+    assert.equal(removed.isError, true);
+    assert.match(JSON.stringify(removed.content), new RegExp(`${option} was removed in 0\.4\.0`, "u"));
+  }
   const templates = await client.listResourceTemplates();
   assert.deepEqual(
     templates.resourceTemplates.map((template) => template.uriTemplate).sort(),

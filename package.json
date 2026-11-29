@@ -4,7 +4,7 @@
     "type": "git",
     "url": "https://github.com/sajidurdev/urma.git"
   },
-  "version": "0.3.1",
+  "version": "0.4.0",
   "mcpName": "io.github.sajidurdev/urma",
   "description": "Inspect public and local videos with captions, transcript search, and timestamped frames over MCP.",
   "homepage": "https://github.com/sajidurdev/urma#readme",

@@ -1,5 +1,8 @@
 const URL_PATTERN = /https?:\/\/[^\s"'<>]+/gi;
-const SIGNED_QUERY_FRAGMENT_PATTERN = /(^|[\s"'(])\?(?=[^\s"'<>]*(?:sig(?:nature)?|token|expire|expires|hdnts|auth|authorization|x-amz-[^=]+|x-goog-[^=]+)=)[^\s"'<>]*/giu;
+// Also matches relative references such as "segment.m4s?...&upsig=...". Each query
+// is taken once and then tested: a lookahead at every "?" is quadratic on hostile text
+const QUERY_PATTERN = /\?[^\s"'<>]*/g;
+const SIGNED_KEY_PATTERN = /(?:sig(?:nature)?|token|expire|expires|expires_at|hdnts|auth|authorization|x-amz-[^=]{1,64}|x-goog-[^=]{1,64})=/iu;
 
 export function redactText(value: string): string {
   return value.replace(URL_PATTERN, (raw) => {
@@ -19,7 +22,10 @@ export function redactText(value: string): string {
       /* replace malformed URL-shaped diagnostics wholesale */
     }
     return "[remote-url-redacted]";
-  }).replace(SIGNED_QUERY_FRAGMENT_PATTERN, "$1[query-redacted]");
+  }).replace(
+    QUERY_PATTERN,
+    (query) => SIGNED_KEY_PATTERN.test(query) ? "[query-redacted]" : query,
+  );
 }
 
 export function redactModelText(value: string): string {
