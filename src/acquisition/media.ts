@@ -447,6 +447,20 @@ function targetedDerivativeUnavailable(
   });
 }
 
+const SEGMENT_QUERY_REASON = "segment-query-required";
+
+function segmentQueryUnavailable(): UrmaError {
+  return targetedDerivativeUnavailable(
+    "HLS segments require the playlist query, so yt-dlp cannot download a bounded section",
+    { reason: SEGMENT_QUERY_REASON },
+  );
+}
+
+function needsCompleteMedia(error: unknown): boolean {
+  return error instanceof UrmaError &&
+    error.detail.reason === SEGMENT_QUERY_REASON;
+}
+
 function videoFormats(source: ResolvedSource): FormatSummary[] {
   return source.formats.filter(
     (item) =>
@@ -846,14 +860,20 @@ export class MediaAcquirer {
     source: ResolvedSource,
     ref: InvestigationRef,
     signal?: AbortSignal,
+    preferProgressive = false,
   ): Promise<AcquiredMedia> {
-    const formats = evidenceFormats(source, false);
-    const format = formats.find(
-      (item) =>
-        item.estimatedBytes === null ||
-        Math.ceil(item.estimatedBytes) <=
-          this.config.limits.maxReusableEvidenceMediaBytes,
-    ) ??
+    const all = evidenceFormats(source, false);
+    const fits = (item: FormatSummary) =>
+      item.estimatedBytes === null ||
+      Math.ceil(item.estimatedBytes) <=
+        this.config.limits.maxReusableEvidenceMediaBytes;
+    const progressive = all.filter((item) =>
+      item.protocol === "https" || item.protocol === "http"
+    );
+    const formats = preferProgressive && progressive.some(fits)
+      ? progressive
+      : all;
+    const format = formats.find(fits) ??
       formats[0] ??
       null;
     if (!format) {
@@ -901,12 +921,18 @@ export class MediaAcquirer {
         ? await this.#verifyCachedSection(requirement, cached, signal)
         : cached;
     }
-    return await this.#download(
-      source,
-      ref,
-      sectionSpec(source, startMs, endMs),
-      signal,
-    );
+    try {
+      return await this.#download(
+        source,
+        ref,
+        sectionSpec(source, startMs, endMs),
+        signal,
+      );
+    } catch (error) {
+      if (!needsCompleteMedia(error)) throw error;
+      // One file keeps one resolution; HLS renditions can change it mid-video
+      return await this.reusableEvidence(source, ref, signal, true);
+    }
   }
 
   async sections(
@@ -1001,6 +1027,7 @@ export class MediaAcquirer {
             : normalizeError(batchFailure).code;
           if (batchFailureCode === "CANCELLED") throw batchFailure;
           if (
+            needsCompleteMedia(batchFailure) ||
             batchFailureCode === "MEDIA_BUDGET_EXCEEDED" ||
             batchFailureCode === "MEDIA_ACQUISITION_TIMEOUT"
           ) {
@@ -1029,6 +1056,7 @@ export class MediaAcquirer {
           );
         }
       }
+      await this.#useCompleteMedia(unique, outcomes, signal);
     } finally {
       diagnosticLog(this.config.debug, "bounded-section-batching", {
         logicalSectionRequirements: diagnostics.logicalSectionRequirements,
@@ -1065,6 +1093,41 @@ export class MediaAcquirer {
           ),
         };
     });
+  }
+
+  /** One complete copy per source answers every section that cannot be cut */
+  async #useCompleteMedia(
+    requirements: ReadonlyMap<string, SectionBatchRequirement>,
+    outcomes: Map<string, SectionAcquisitionResult>,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const copies = new Map<string, SectionAcquisitionResult>();
+    for (const [identity, { source, investigationRef }] of requirements) {
+      const outcome = outcomes.get(identity);
+      if (outcome?.status !== "rejected" || !needsCompleteMedia(outcome.reason)) {
+        continue;
+      }
+      const key = JSON.stringify([source.sourceRef, source.revision]);
+      let copy = copies.get(key);
+      if (!copy) {
+        try {
+          copy = {
+            status: "fulfilled",
+            value: await this.reusableEvidence(
+              source,
+              investigationRef,
+              signal,
+              true,
+            ),
+          };
+        } catch (error) {
+          if (normalizeError(error).code === "CANCELLED") throw error;
+          copy = { status: "rejected", reason: error };
+        }
+        copies.set(key, copy);
+      }
+      outcomes.set(identity, copy);
+    }
   }
 
   async #cachedSection(
@@ -1350,6 +1413,7 @@ export class MediaAcquirer {
                   remoteSignal,
                 );
                 deadline?.assertActive();
+                if (lease?.segmentQuery) throw segmentQueryUnavailable();
                 result = await this.downloader.run(
                   [
                     ...eligible.flatMap((requirement) => [
@@ -2064,8 +2128,19 @@ export class MediaAcquirer {
               remoteSignal,
             );
             deadline?.assertActive();
+            if (spec.kind === "media_section" && lease?.segmentQuery) {
+              throw segmentQueryUnavailable();
+            }
             await this.downloader.run(
               [
+                // yt-dlp skips a missing fragment by default, leaving a hole: an
+                // exact frame asked for inside it would come from a later moment
+                ...(spec.kind === "evidence_media"
+                  ? ["--abort-on-unavailable-fragments"]
+                  : []),
+                ...(lease?.segmentQuery
+                  ? ["--extractor-args", "generic:fragment_query"]
+                  : []),
                 ...(lease
                   ? [
                     ...withoutFormatSelector(spec.args, spec.format.id),

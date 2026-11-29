@@ -17,6 +17,7 @@ import {
   type SectionAcquisitionOutcome,
   type SectionBatchRequirement,
 } from "../../src/acquisition/media.js";
+import { candidateKeyForSourceFormat } from "../../src/sources/candidates.js";
 import { FrameAcquirer } from "../../src/acquisition/frames.js";
 import { loadConfig } from "../../src/config.js";
 import {
@@ -877,4 +878,173 @@ test("batch diagnostics distinguish logical work, outer invocation, validation, 
   assert.equal(summary.multiSectionYtDlpInvocations, 1);
   assert.equal(summary.batchSectionsMissingUnmapped, 2);
   assert.equal(summary.fallbackSectionsSuccessful, 2);
+});
+
+// Loom signs only the playlist URL's query; its relative segments return 403 without it
+function leasingDownloader(
+  ctx: Awaited<ReturnType<typeof fixture>>,
+  segmentQuery: boolean,
+  calls: string[][],
+  leased: string[] = [],
+) {
+  return {
+    lease: async (
+      selected: ResolvedSource,
+      format: ResolvedSource["formats"][number],
+    ) => {
+      leased.push(format.id);
+      return {
+        snapshotRef: selected.snapshotRef,
+        sourceRef: selected.sourceRef,
+        candidateKey: candidateKeyForSourceFormat(selected, format),
+        formatId: format.id,
+        deliveryUrl: "https://fixture.invalid/hls/video.m3u8?Signature=fixture",
+        ...(segmentQuery && format.protocol === "m3u8_native"
+          ? { segmentQuery: true }
+          : {}),
+        expiresAtMs: Date.now() + 60_000,
+      };
+    },
+    run: async (args: readonly string[]) => {
+      calls.push([...args]);
+      const outputDirectory = String(args[args.indexOf("--paths") + 1]);
+      await copyFile(ctx.video, path.join(outputDirectory, "media.mp4"));
+      return processResult(args);
+    },
+  };
+}
+
+function assertCompleteDownload(args: readonly string[]) {
+  assert.equal(args.includes("--download-sections"), false);
+  assert.equal(args[args.indexOf("--extractor-args") + 1], "generic:fragment_query");
+  assert.equal(args.includes("--abort-on-unavailable-fragments"), true);
+}
+
+test("frames from segment-query HLS come from one complete download", async (t) => {
+  const ctx = await fixture(t);
+  const calls: string[][] = [];
+  const media = new MediaAcquirer(
+    ctx.config,
+    ctx.store,
+    ctx.blobs,
+    leasingDownloader(ctx, true, calls),
+  );
+  const frames = await new FrameAcquirer(
+    ctx.config,
+    ctx.store,
+    ctx.blobs,
+    media,
+  ).get(ctx.resolved, ctx.ref, [1_000, 4_000]);
+  assert.deepEqual(frames.map((frame) => frame.atMs), [1_000, 4_000]);
+  assert.equal(calls.length, 1);
+  assertCompleteDownload(calls[0]!);
+
+  const section = await media.section(ctx.resolved, ctx.ref, 1_000, 3_001);
+  assert.equal(section.artifact.kind, "evidence_media");
+  assert.equal(calls.length, 1);
+});
+
+test("a batch of segment-query sections shares one complete download", async (t) => {
+  const ctx = await fixture(t);
+  const calls: string[][] = [];
+  const outcomes = await new MediaAcquirer(
+    ctx.config,
+    ctx.store,
+    ctx.blobs,
+    leasingDownloader(ctx, true, calls),
+  ).sections(requirements(ctx.resolved, ctx.ref, 3));
+  assert.deepEqual(
+    outcomes.map((outcome) =>
+      outcome.status === "fulfilled" ? outcome.value.artifact.kind : outcome.reason
+    ),
+    ["evidence_media", "evidence_media", "evidence_media"],
+  );
+  assert.equal(calls.length, 1);
+  assertCompleteDownload(calls[0]!);
+});
+
+test("a progressive file is preferred over segment-query HLS", async (t) => {
+  const ctx = await fixture(t);
+  const calls: string[][] = [];
+  const leased: string[] = [];
+  const resolved: ResolvedSource = {
+    ...ctx.resolved,
+    formats: [
+      ...ctx.resolved.formats,
+      { ...ctx.resolved.formats[0]!, id: "progressive", protocol: "https", height: 144 },
+    ],
+  };
+  const value = await new MediaAcquirer(
+    ctx.config,
+    ctx.store,
+    ctx.blobs,
+    leasingDownloader(ctx, true, calls, leased),
+  ).section(resolved, ctx.ref, 1_000, 3_001);
+  assert.equal(value.artifact.kind, "evidence_media");
+  assert.equal(value.artifact.producer.formatId, "progressive");
+  assert.deepEqual(leased, ["hls", "progressive"]);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0]!.includes("--download-sections"), false);
+  assert.equal(calls[0]!.includes("--extractor-args"), false);
+});
+
+test("an over-budget progressive file leaves the segment-query HLS copy", async (t) => {
+  const ctx = await fixture(t);
+  const calls: string[][] = [];
+  const resolved: ResolvedSource = {
+    ...ctx.resolved,
+    formats: [
+      ...ctx.resolved.formats,
+      {
+        ...ctx.resolved.formats[0]!,
+        id: "progressive",
+        protocol: "https",
+        estimatedBytes: ctx.config.limits.maxReusableEvidenceMediaBytes + 1,
+      },
+    ],
+  };
+  const value = await new MediaAcquirer(
+    ctx.config,
+    ctx.store,
+    ctx.blobs,
+    leasingDownloader(ctx, true, calls),
+  ).section(resolved, ctx.ref, 1_000, 3_001);
+  assert.equal(value.artifact.producer.formatId, "hls");
+  assertCompleteDownload(calls[0]!);
+});
+
+test("only exact-frame copies abort instead of skipping a missing fragment", async (t) => {
+  const ctx = await fixture(t);
+  const calls: string[][] = [];
+  const media = new MediaAcquirer(
+    ctx.config,
+    ctx.store,
+    ctx.blobs,
+    leasingDownloader(ctx, false, calls),
+  );
+  await media.reusableEvidence(ctx.resolved, ctx.ref);
+  await media.navigation(ctx.resolved, ctx.ref);
+  assert.equal(calls.length, 2);
+  // Overview samples are sparse and nominal, so a hole does not fail that copy
+  assert.deepEqual(
+    calls.map((args) => args.includes("--abort-on-unavailable-fragments")),
+    [true, false],
+  );
+  assert(calls.every((args) => !args.includes("--extractor-args")));
+});
+
+test("ordinary HLS leases keep bounded sections and never forward a query", async (t) => {
+  const ctx = await fixture(t);
+  const calls: string[][] = [];
+  const [requirement] = requirements(ctx.resolved, ctx.ref, 1);
+  const value = await new MediaAcquirer(
+    ctx.config,
+    ctx.store,
+    ctx.blobs,
+    leasingDownloader(ctx, false, calls),
+  ).section(ctx.resolved, ctx.ref, requirement!.startMs, requirement!.endMs);
+  assert.equal(value.artifact.kind, "media_section");
+  assert.equal(calls.length, 1);
+  assert.equal(rangeArguments(calls[0]!).length, 1);
+  assert.equal(calls[0]!.includes("--extractor-args"), false);
 });

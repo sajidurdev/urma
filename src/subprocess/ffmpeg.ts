@@ -8,8 +8,48 @@ import { subprocessMediaInput } from "./remote-media.js";
 import { verifyRuntimeTool } from "../distribution/integrity.js";
 import type { AnalysisDimensions } from "../core/visual-delta.js";
 
-export type RgbFrame = Readonly<{ rgb: Buffer; presentationTimeMs: number; keyframe: boolean; sceneScore: number }>;
-export type RgbScanWindow = Readonly<{ startMs: number; endMs: number; maxFrames: number }>;
+export type RgbFrame = Readonly<{ rgb: Buffer; presentationTimeMs: number; keyframe: boolean }>;
+export type AnalysisMask = Readonly<{ x: number; y: number; width: number; height: number }>;
+
+function validMasks(masks: readonly AnalysisMask[] | undefined, width: number, height: number): boolean {
+  return (masks ?? []).every((mask) => [mask.x, mask.y, mask.width, mask.height].every(Number.isSafeInteger) &&
+    mask.x >= 0 && mask.y >= 0 && mask.width >= 1 && mask.height >= 1 && mask.x + mask.width <= width && mask.y + mask.height <= height);
+}
+
+/** Scale to the analysis grid, then paint excluded pixels one constant color so they never register change. */
+function analysisScale(width: number, height: number, masks: readonly AnalysisMask[] | undefined): string {
+  return `scale=${width}:${height}:flags=area,setsar=1,format=rgb24` +
+    (masks ?? []).map((mask) => `,drawbox=x=${mask.x}:y=${mask.y}:w=${mask.width}:h=${mask.height}:color=black:t=fill`).join("");
+}
+
+/** Pair raw RGB24 output with showinfo PTS records; every emitted frame must have a measured timestamp. */
+function parseRgbFrames(stdout: Buffer, stderr: string, width: number, height: number, maxFrames: number, mergeRepeats = false): RgbFrame[] {
+  const frameBytes = width * height * 3;
+  const count = stdout.length / frameBytes;
+  const timebases = [...stderr.matchAll(/^\[Parsed_showinfo_[^\]]+\] config in time_base:\s*(\d+)\/(\d+)/gmu)];
+  const records = [...stderr.matchAll(/^\[Parsed_showinfo_[^\]]+\].*?\bn:\s*(\d+)\s+pts:\s*(-?\d+)\s+pts_time:[^\r\n]*?\bs:(\d+)x(\d+).*?\biskey:(\d+)/gmu)];
+  const numerator = Number(timebases[0]?.[1]), denominator = Number(timebases[0]?.[2]);
+  if (!Number.isInteger(count) || count > maxFrames || count > records.length ||
+    (count > 0 && ![numerator, denominator].every((value) => Number.isSafeInteger(value) && value > 0))) {
+    throw new UrmaError("MEDIA_INVALID", "RGB output did not match its frame geometry or measured timestamp records");
+  }
+  const frames: RgbFrame[] = [];
+  for (let index = 0; index < count; index++) {
+    const record = records[index]!;
+    const pts = Number(record[2]);
+    const presentationTimeMs = pts * numerator * 1000 / denominator;
+    // A frame selected by two interleaved branches is emitted twice with one timestamp.
+    if (mergeRepeats && presentationTimeMs === frames.at(-1)?.presentationTimeMs &&
+      stdout.subarray(index * frameBytes, (index + 1) * frameBytes).equals(frames.at(-1)!.rgb)) continue;
+    if (Number(record[1]) !== index || !Number.isSafeInteger(pts) || Number(record[3]) !== width || Number(record[4]) !== height ||
+      !Number.isFinite(presentationTimeMs) || Math.abs(presentationTimeMs) > Number.MAX_SAFE_INTEGER ||
+      presentationTimeMs <= (frames.at(-1)?.presentationTimeMs ?? -Infinity)) {
+      throw new UrmaError("MEDIA_INVALID", "RGB frame timestamps or display geometry changed during analysis");
+    }
+    frames.push({ rgb: stdout.subarray(index * frameBytes, (index + 1) * frameBytes), presentationTimeMs, keyframe: record[5] === "1" });
+  }
+  return frames;
+}
 export type SelectedFrameTimestamp = Readonly<{ pts: string; timeBase: string; presentationTimeMs: number }>;
 
 export class Ffmpeg {
@@ -118,12 +158,112 @@ export class Ffmpeg {
       return frameCropGeometry(crop, Number(size[1]), Number(size[2]));
     }
   }
+  /**
+   * One sequential pass that compares every decoded frame with the start of its still period.
+   * Emits RGB only for the first frame, one frame inside each still period, and each frame that
+   * ends a still period. Stills come from freezedetect: a period with every frame within `noise`
+   * mean absolute difference of its first frame, lasting at least `minStillMs`.
+   */
+  async rgbChanges(
+    media: string,
+    dimensions: AnalysisDimensions,
+    options: Readonly<{ seekMs: number; endMs: number; maxFrames: number; timeoutMs: number; noise: number; minStillMs: number;
+      sampleStrideMs?: number; branchCap?: number; masks?: readonly AnalysisMask[] }>,
+    signal?: AbortSignal,
+  ): Promise<{ frames: (RgbFrame & { kind: "first" | "still" | "change" | "sample"; sampled: boolean })[]; stills: { startMs: number; endMs: number | null }[];
+    emitted: number; complete: boolean; changesCapped: boolean }> {
+    const { width, height } = dimensions;
+    if (!Number.isSafeInteger(options.maxFrames) || options.maxFrames < 2 || options.maxFrames > 240 ||
+      ![width, height].every((value) => Number.isSafeInteger(value) && value >= 4 && value % 4 === 0) || width > 256 || height > 144 ||
+      !Number.isFinite(options.seekMs) || options.seekMs < 0 || !Number.isFinite(options.endMs) || options.endMs <= options.seekMs ||
+      !Number.isSafeInteger(options.timeoutMs) || options.timeoutMs < 1 || options.timeoutMs > 15_000 ||
+      !(options.noise > 0 && options.noise < 1) || !(options.minStillMs > 0) || !validMasks(options.masks, width, height) ||
+      (options.sampleStrideMs !== undefined && !(options.sampleStrideMs > 0)) ||
+      (options.branchCap !== undefined && !(Number.isSafeInteger(options.branchCap) && options.branchCap >= 1))) {
+      throw new UrmaError("INVALID_SOURCE", "Change analysis requires a 4px grid within 256x144, 2-240 frames, ordered finite seek bounds, noise in (0,1), a positive still duration and a 1-15000 ms timeout");
+    }
+    await verifyRuntimeTool(this.config, "ffmpeg");
+    const mediaInput = await subprocessMediaInput(media, this.remoteContext);
+    const frameBytes = width * height * 3;
+    const seconds = (ms: number) => (ms / 1000).toFixed(9);
+    const sampling = options.sampleStrideMs !== undefined;
+    const branchCap = options.branchCap === undefined ? "" : `,select='lt(selected_n\\,${options.branchCap})'`;
+    const branches = sampling ? 4 : 3;
+    // One detector before the split: every branch sees the same still-period metadata and it logs once.
+    const graph = [
+      `[0:v:0]trim=end=${seconds(options.endMs)},${analysisScale(width, height, options.masks)},` +
+        `freezedetect@detect=n=${options.noise}:d=${seconds(options.minStillMs)},` +
+        `split=${branches}[first_in][still_in][change_in]${sampling ? "[sample_in]" : ""}`,
+      "[first_in]trim=end_frame=1[first]",
+      // Branch caps bound still and change frames while the pass, and its samples, still cover the range.
+      `[still_in]metadata=mode=select:key=lavfi.freezedetect.freeze_start${branchCap}[still]`,
+      `[change_in]metadata=mode=select:key=lavfi.freezedetect.freeze_end${branchCap},metadata=mode=add:key=urma.change:value=1[change]`,
+      ...(sampling ? [`[sample_in]select='isnan(prev_selected_t)+gte(t-prev_selected_t\\,${seconds(options.sampleStrideMs!)})',` +
+        "metadata=mode=add:key=urma.sample:value=1[sample]"] : []),
+      // Interleave orders the selections by timestamp into one microsecond-timebase stream; the
+      // print filters log the exact PTS of change and sample frames.
+      `[first][still][change]${sampling ? "[sample]" : ""}interleave=n=${branches},metadata@changes=mode=print:key=urma.change,` +
+        `${sampling ? "metadata@samples=mode=print:key=urma.sample," : ""}showinfo[out]`,
+    ].join(";");
+    const result = await this.runner(this.config.ffmpeg, [
+      ...mediaInput.args, "-v", "info", "-copyts", "-start_at_zero",
+      "-max_alloc", "67108864",
+      "-threads", "1", "-filter_threads", "1", "-max_pixels", "8388608",
+      ...(options.seekMs > 0 ? ["-ss", (options.seekMs / 1000).toFixed(9)] : []),
+      "-i", mediaInput.input,
+      "-filter_complex_threads", "1", "-filter_complex", graph, "-map", "[out]",
+      "-an", "-sn", "-dn",
+      "-frames:v", String(options.maxFrames), "-fps_mode", "passthrough",
+      "-threads", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1",
+    ], {
+      timeoutMs: options.timeoutMs, signal, inputFile: mediaInput.inputFile,
+      maxStdoutBytes: frameBytes * options.maxFrames,
+      // Still-period events keep logging after the branch caps; at most one per 100 ms of video.
+      maxStderrBytes: this.config.limits.subprocessStderrBytes,
+      debug: this.config.debug, label: "ffmpeg", diagnosticRole: "ffmpeg-visual-analysis",
+    });
+    const stderr = result.stderr.toString("utf8");
+    const frames = parseRgbFrames(result.stdout, stderr, width, height, options.maxFrames, true);
+    const emitted = result.stdout.length / frameBytes;
+    // FFmpeg 6.1 logs this filter as "freezedetect", newer releases by its instance name.
+    const events = [...stderr.matchAll(/^\[freezedetect(?:@detect)? @ [^\]]+\] lavfi\.freezedetect\.(freeze_start|freeze_end): (\d+(?:\.\d+)?)\s*$/gmu)];
+    // A print filter logs "frame:N pts:P" for each marked frame, in the interleaved microsecond timebase.
+    const marked = (records: RegExp) => {
+      const pts = new Set([...stderr.matchAll(records)].map((match) => Number(match[1])));
+      return (frame: RgbFrame) => pts.has(Math.round(frame.presentationTimeMs * 1000));
+    };
+    const changed = marked(/^\[metadata@changes @ [^\]]+\] frame:\s*\d+\s+pts:\s*(\d+)\s/gmu);
+    const sampled = marked(/^\[metadata@samples @ [^\]]+\] frame:\s*\d+\s+pts:\s*(\d+)\s/gmu);
+    const classified = frames.map((frame, index) => ({ ...frame, sampled: sampled(frame),
+      kind: index === 0 ? "first" as const : changed(frame) ? "change" as const
+        : sampled(frame) ? "sample" as const : "still" as const }));
+    // FFmpeg 6.1 logs still bounds with six significant digits, so use the emitted frame's exact PTS.
+    const anchors = classified.filter((frame) => frame.kind === "first" || frame.kind === "change")
+      .map((frame) => frame.presentationTimeMs);
+    const exact = (ms: number) => {
+      const rounding = ms > 0 ? 0.5 * 10 ** (Math.floor(Math.log10(ms / 1000)) - 5) * 1000 : 0;
+      return anchors.find((anchor) => Math.abs(anchor - ms) <= rounding + 0.0015) ?? ms;
+    };
+    const stills: { startMs: number; endMs: number | null }[] = [];
+    for (const [, kind, value] of events) {
+      const ms = exact(Number(value) * 1000);
+      if (kind === "freeze_start") stills.push({ startMs: ms, endMs: null });
+      else if (stills.at(-1)?.endMs === null) stills.at(-1)!.endMs = ms;
+      else throw new UrmaError("MEDIA_INVALID", "Still-period records ended a period that never started");
+    }
+    return {
+      frames: classified, stills, emitted, complete: emitted < options.maxFrames,
+      changesCapped: options.branchCap !== undefined &&
+        classified.filter((frame) => frame.kind === "change").length >= options.branchCap,
+    };
+  }
+
   /** Bounded RGB24 output, with PTS retained relative to this input's container origin. */
   async rgbFrames(
     media: string,
     dimensions: AnalysisDimensions,
-    options: Readonly<{ seekMs: number; endMs: number; maxFrames: number; keyframes?: boolean; scene?: boolean; sceneThreshold?: number;
-      timeoutMs: number; windows?: readonly RgbScanWindow[] }>,
+    options: Readonly<{ seekMs: number; endMs: number; maxFrames: number; keyframes?: boolean;
+      timeoutMs: number; strideMs?: number; afterMs?: number; masks?: readonly AnalysisMask[] }>,
     signal?: AbortSignal,
   ): Promise<RgbFrame[]> {
     const { width, height } = dimensions;
@@ -131,39 +271,21 @@ export class Ffmpeg {
       ![width, height].every((value) => Number.isSafeInteger(value) && value >= 4 && value % 4 === 0) || width > 256 || height > 144 ||
       !Number.isFinite(options.seekMs) || options.seekMs < 0 || !Number.isFinite(options.endMs) || options.endMs <= options.seekMs ||
       !Number.isSafeInteger(options.timeoutMs) || options.timeoutMs < 1 || options.timeoutMs > 15_000 ||
-      (options.sceneThreshold !== undefined && (!Number.isFinite(options.sceneThreshold) || options.sceneThreshold <= 0 || options.sceneThreshold > 100))) {
-      throw new UrmaError("INVALID_SOURCE", "RGB analysis requires a 4px grid within 256x144, 1-240 frames, ordered finite seek bounds and a 1-15000 ms timeout");
-    }
-    const windows = options.windows;
-    if (windows && (windows.length < 2 || windows.length > 8 || options.keyframes || !options.scene ||
-      windows.some((window, index) => !Number.isFinite(window.startMs) || !Number.isFinite(window.endMs) ||
-        window.startMs < (windows[index - 1]?.endMs ?? options.seekMs) || window.endMs > options.endMs ||
-        window.startMs >= window.endMs || !Number.isSafeInteger(window.maxFrames) || window.maxFrames < 1) ||
-      windows.reduce((sum, window) => sum + window.maxFrames, 0) !== options.maxFrames)) {
-      throw new UrmaError("INVALID_SOURCE", "A shared RGB scan requires 2-8 ordered, disjoint windows within its time and frame budgets");
+      (options.strideMs !== undefined && (!Number.isFinite(options.strideMs) || options.strideMs <= 0)) ||
+      (options.afterMs !== undefined && (!Number.isFinite(options.afterMs) || options.afterMs >= options.endMs)) ||
+      !validMasks(options.masks, width, height)) {
+      throw new UrmaError("INVALID_SOURCE", "RGB analysis requires a 4px grid within 256x144, 1-240 frames, ordered finite seek bounds, a positive stride and a 1-15000 ms timeout");
     }
     await verifyRuntimeTool(this.config, "ffmpeg");
     const mediaInput = await subprocessMediaInput(media, this.remoteContext);
-    const frameBytes = width * height * 3;
     const seconds = (ms: number) => (ms / 1000).toFixed(9);
-    const scale = `scale=${width}:${height}:flags=area,setsar=1,format=rgb24`;
-    const scene = `scdet=threshold=${options.sceneThreshold ?? 10}`;
-    let graph: string | undefined;
-    if (windows) {
-      // Each expression register counts samples routed to its own scene detector.
-      const routes = windows.map((window, i) =>
-        `if(gte(t,${seconds(window.startMs)})*lt(t,${seconds(window.endMs)})*lt(ld(${i}),${window.maxFrames}),st(${i},ld(${i})+1)*0+${i + 1},0)`);
-      const inputLabels = windows.map((_, i) => `[window${i}]`).join("");
-      const outputLabels = windows.map((_, i) => `[scored${i}]`).join("");
-      graph = [
-        `[0:v:0]trim=end=${seconds(options.endMs)},select=n=${windows.length}:e='${routes.join("+")}'${inputLabels}`,
-        // Log native PTS before assigning disjoint ordinal ranges for the raw
-        // pipe. The interleaver's microsecond time base cannot reorder samples.
-        ...windows.map((_, i) => `[window${i}]${scale},${scene},metadata@score${i}=mode=print:key=lavfi.scd.score,` +
-          `showinfo@sample${i},settb=1/1000000,setpts=${i * options.maxFrames}+N[scored${i}]`),
-        `${outputLabels}interleave=n=${windows.length}[out]`,
-      ].join(";");
-    }
+    // Selecting before scaling keeps skipped frames out of the scaler. Seeking alone cannot
+    // exclude a frame within timestamp rounding of the seek point, so afterMs is an explicit bound.
+    const terms = [
+      ...(options.afterMs === undefined ? [] : [`gt(t\\,${seconds(options.afterMs)})`]),
+      ...(options.strideMs === undefined ? [] : [`(isnan(prev_selected_t)+gte(t-prev_selected_t\\,${seconds(options.strideMs)}))`]),
+    ];
+    const select = terms.length === 0 ? "" : `select='${terms.join("*")}',`;
     const result = await this.runner(this.config.ffmpeg, [
       ...mediaInput.args, "-v", "info", "-copyts", "-start_at_zero",
       "-max_alloc", "67108864",
@@ -171,55 +293,18 @@ export class Ffmpeg {
       ...(options.keyframes ? ["-skip_frame", "nokey"] : []),
       ...(options.seekMs > 0 ? ["-ss", (options.seekMs / 1000).toFixed(9)] : []),
       "-i", mediaInput.input,
-      ...(graph ? ["-filter_complex_threads", "1", "-filter_complex", graph, "-map", "[out]", "-enc_time_base", "1:1000000"] : [
-        "-map", "0:v:0", "-to", seconds(options.endMs), "-vf",
-        `${scale},${options.scene ? `${scene},metadata=mode=print:key=lavfi.scd.score,` : ""}showinfo`,
-      ]), "-an", "-sn", "-dn",
+      "-map", "0:v:0", "-to", seconds(options.endMs), "-vf",
+      `${select}${analysisScale(width, height, options.masks)},showinfo`,
+      "-an", "-sn", "-dn",
       "-frames:v", String(options.maxFrames), "-fps_mode", "passthrough",
       "-threads", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1",
     ], {
       timeoutMs: options.timeoutMs, signal, inputFile: mediaInput.inputFile,
-      maxStdoutBytes: frameBytes * options.maxFrames,
+      maxStdoutBytes: width * height * 3 * options.maxFrames,
       maxStderrBytes: Math.min(this.config.limits.subprocessStderrBytes, 512 * 1024),
       debug: this.config.debug, label: "ffmpeg", diagnosticRole: "ffmpeg-visual-analysis",
     });
-    const stderr = result.stderr.toString("utf8");
-    const count = result.stdout.length / frameBytes;
-    if (!Number.isInteger(count) || count > options.maxFrames) {
-      throw new UrmaError("MEDIA_INVALID", "RGB output did not match its frame geometry or measured timestamp records");
-    }
-    const frames: RgbFrame[] = [];
-    for (const [branch, window] of (windows ?? [null]).entries()) {
-      const info = window ? `showinfo@sample${branch} ` : "Parsed_showinfo_";
-      const metadata = window ? `metadata@score${branch} ` : "Parsed_metadata_";
-      const timebases = [...stderr.matchAll(new RegExp(`^\\[${info}[^\\]]+\\] config in time_base:\\s*(\\d+)/(\\d+)`, "gmu"))];
-      const records = [...stderr.matchAll(new RegExp(`^\\[${info}[^\\]]+\\].*?\\bn:\\s*(\\d+)\\s+pts:\\s*(-?\\d+)\\s+pts_time:[^\\r\\n]*?\\bs:(\\d+)x(\\d+).*?\\biskey:(\\d+)`, "gmu"))];
-      const scores = [...stderr.matchAll(new RegExp(`^\\[${metadata}[^\\]]+\\] lavfi\\.scd\\.score=([0-9.]+)`, "gmu"))];
-      const branchCount = window ? records.length : count;
-      const numerator = Number(timebases[0]?.[1]), denominator = Number(timebases[0]?.[2]);
-      if (branchCount > (window?.maxFrames ?? records.length) || frames.length + branchCount > count ||
-        (window && (scores.length !== branchCount || timebases.length > 1)) ||
-        (branchCount > 0 && ![numerator, denominator].every((value) => Number.isSafeInteger(value) && value > 0))) {
-        throw new UrmaError("MEDIA_INVALID", "RGB output did not match its frame geometry or measured timestamp records");
-      }
-      for (let index = 0; index < branchCount; index++) {
-        const record = records[index]!;
-        const pts = Number(record[2]);
-        const presentationTimeMs = pts * numerator * 1000 / denominator;
-        const score = options.scene ? Number(scores[index]?.[1]) : 0;
-        if (Number(record[1]) !== index || !Number.isSafeInteger(pts) || Number(record[3]) !== width || Number(record[4]) !== height ||
-          !Number.isFinite(presentationTimeMs) || Math.abs(presentationTimeMs) > Number.MAX_SAFE_INTEGER ||
-          !Number.isFinite(score) || score < 0 || score > 100 || (window &&
-            (presentationTimeMs < window.startMs || presentationTimeMs >= window.endMs || presentationTimeMs <= (frames.at(-1)?.presentationTimeMs ?? -Infinity)))) {
-          throw new UrmaError("MEDIA_INVALID", "RGB frame timestamps, scene scores or display geometry changed during analysis");
-        }
-        const offset = frames.length * frameBytes;
-        frames.push({ rgb: result.stdout.subarray(offset, offset + frameBytes), presentationTimeMs,
-          keyframe: record[5] === "1", sceneScore: score });
-      }
-    }
-    if (frames.length !== count) throw new UrmaError("MEDIA_INVALID", "RGB output did not match its measured timestamp records");
-    return frames;
+    return parseRgbFrames(result.stdout, result.stderr.toString("utf8"), width, height, options.maxFrames);
   }
 
   async textSubtitles(media: string, streamIndex: number, signal?: AbortSignal): Promise<Buffer> {

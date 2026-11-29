@@ -186,6 +186,8 @@ for caption, sampling, and analysis bounds.
   Instagram Reels, Loom, Streamable, and Mux HLS. These are individual examples;
   access and delivery formats can change. Other sources, including YouTube,
   are best effort. yt-dlp support alone does not guarantee Urma compatibility.
+  For Loom, the first exact frame can download a complete copy, subject to the
+  [acquisition limits](#acquisition-limits).
 - **Local videos:** regular files within explicitly allowed folders, with
   matching caption files or supported embedded text subtitles.
 - **Unsupported sources:** live or upcoming streams, playlists of multiple

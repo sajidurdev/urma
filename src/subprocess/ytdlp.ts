@@ -442,6 +442,10 @@ export class YtDlp {
       candidateKey: expectedCandidate,
       formatId: format.id,
       deliveryUrl,
+      ...(typeof selected.extra_param_to_segment_url === "string" &&
+          selected.extra_param_to_segment_url !== ""
+        ? { segmentQuery: true }
+        : {}),
       expiresAtMs: Date.now() + this.config.limits.maxRemoteAcquisitionWallMs,
     };
   }

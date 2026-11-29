@@ -400,6 +400,9 @@ export class SafeProxy {
         void this.#handleConnect(request, client, head);
       });
       server.on("connection", (socket) => {
+        // Node hands a CONNECT socket over with no error listener, and a child
+        // that exits mid-request resets it; unhandled, that ends the whole server
+        socket.on("error", () => socket.destroy());
         this.#sockets.add(socket);
         socket.setNoDelay(true);
         socket.once("close", () => this.#sockets.delete(socket));

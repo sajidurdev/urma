@@ -405,12 +405,13 @@ export async function runChecked(
 ): Promise<ProcessResult> {
   const result = await runProcess(executable, args, options);
   if (result.code !== 0) {
-    const raw = result.stderr.toString("utf8").trim().slice(-4000) ||
-      result.stdout.toString("utf8").trim().slice(-4000);
+    const raw = result.stderr.toString("utf8").trim() ||
+      result.stdout.toString("utf8").trim();
     throw new UrmaError(
       "SOURCE_UNAVAILABLE",
+      // Redact before truncating: a cut URL loses the prefix that identifies it
       `${executable} failed with exit code ${result.code}: ${
-        redactText(raw) || "no diagnostic output"
+        redactText(raw).slice(-4000) || "no diagnostic output"
       }`,
       {
         retryable: true,

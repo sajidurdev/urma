@@ -1,6 +1,6 @@
 # Tool reference
 
-Urma v0.3.0 exposes five MCP tools. Start with `inspect_video`, then use its
+Urma v0.4.0 exposes five MCP tools. Start with `inspect_video`, then use its
 `investigationRef` for captions and images. [Installation and configuration](../README.md#quick-start)
 are in the README.
 
@@ -62,12 +62,10 @@ then language, then stream index. A sidecar takes priority over embedded tracks.
 
 Embedded tracks have `kind: "unknown"` and `embedded` metadata containing
 `streamIndex`, `codec`, and `default`. Unknown tracks without a known origin
-cannot be acquired. Embedded extraction reads pinned video bytes, preserves
-container-relative cue times, and omits styling. It has a 15-second deadline
-(or the smaller media timeout) and the resource-byte limit. Empty or absent
-usable tracks fail with `CAPTIONS_UNAVAILABLE`. Bitmap subtitles are unsupported.
-Refresh older local snapshots to discover embedded tracks; existing investigations
-retain their original track lists.
+cannot be acquired. Embedded extraction keeps source-timeline cue times and
+omits styling. Empty or unusable tracks fail with `CAPTIONS_UNAVAILABLE`, and
+bitmap subtitles are unsupported. Refresh older local snapshots to discover
+embedded tracks; existing investigations keep their original track lists.
 
 Caption bytes are pinned on first successful acquisition for a snapshot.
 Cache repair must reproduce those bytes. Changed downloads or inconsistent
@@ -196,7 +194,7 @@ For a new call, provide `request` with one of these `kind` values:
 | `burst` | `startMs`, `endMs`, `count`: 2–12 evenly spaced samples in time order. |
 | `cadence` | `startMs`, `endMs`, positive integer `cadenceMs`; paged fixed intervals. |
 | `refine` | Required `budget`: 1–12; optional bounds default to the whole video; `basis`: `visual` (default) or `exact`. |
-| `discover` | Required `budget`: 1–12; optional bounds default to the whole video; scan options below. |
+| `discover` | Required `budget`: 1–12; optional bounds default to the whole video; [discovery options](#discovery) below. |
 
 Optional top-level arguments:
 
@@ -260,7 +258,7 @@ Omit `request`; repeat `presentation: "panel"` if wanted. Cursors bind the
 investigation, snapshot, and schedule to the running process. After a server
 restart, begin again with the original cadence request.
 
-### Refinement and discovery
+### Refinement
 
 `refine` repeatedly splits the largest remaining gap at its midpoint, rounded
 down, breaking ties by earlier start. `exact` uses all returned exact-frame
@@ -285,39 +283,66 @@ or an empty `frames` array with no panel, can mean the range is exhausted or
 remaining timestamps are reserved by another call. Distinct request times do
 not establish distinct scenes.
 
-`discover` searches for visual transitions using scene scores and pixel changes.
-It scans the full displayed frame; `crop` affects retrieved images, not the scan.
+### Discovery
 
-| Discovery option | Default | Accepted values |
+`discover` finds visual changes in the requested range and returns frames for up
+to `budget` of them. It analyzes the full displayed frame; `crop` affects the
+returned images, not the analysis.
+
+| Option | Default | Accepted values |
 | --- | ---: | --- |
-| `maxFrames` | 120 | 4–240 output frames across coarse and fine scans |
-| `maxScanMs` | 30000 | 1–30000 ms total across sampled windows |
-| `sceneThreshold` | 10 | Greater than 0 and at most 100 |
-| `minChangedRatio` | 0.08 | Greater than 0 and at most 1 |
-| `keyframeAssist` | `false` | Boolean; optional coarse scan followed by a fine scan |
+| `minRegionRatio` | 0.0002 | Above 0, at most 1. Smallest connected changed region that counts, as a fraction of the frame. |
+| `excludeRegions` | none | Up to 8 `{x, y, w, h}` rectangles, in `crop` coordinates, to ignore. |
+| `maxFrames` | 240 | 4–240 analysis frames. |
+| `keyframeAssist` | `false` | Boolean. Sample keyframes instead of comparing every frame. |
 
-A candidate qualifies at either threshold. Candidates rank by the larger of
-scene score divided by 100 and changed-pixel fraction, with earlier ties first;
-selected candidates are retrieved in time order. `candidateCount` and
-`omittedCandidateCount` report budget omissions. Dense or long intervals divide
-the frame budget among up to eight deterministic windows spanning the requested
-range. Discovery preserves decoded presentation times and scores transitions
-within each sampled window. A change across an unexamined gap does not qualify
-as a transition. Optional keyframe scouting shares the frame budget.
+The 0.3.x options `maxScanMs`, `sceneThreshold`, and `minChangedRatio` are rejected.
 
-`discovery` retains scan bounds, thresholds, provenance, decoded times, candidates,
-and truncation flags. Candidate request times round decoded times down to integer
-milliseconds; their JPEGs follow ordinary frame selection and can include
-`selectedFrame` independently of the scan's decoded time. `scanWindows` reports
-requested windows, per-window frame limits, emitted counts, and measured times.
-`scanInterval` is their enclosing range, not continuous coverage.
-`unobservedIntervals` lists every gap between decoded sample instants and the
-requested edges, retaining fractional timestamps. `scanSamplingGaps` keeps the
-five largest gaps using floored milliseconds for compatibility.
-`provenance.selectedFramePtsAvailable` is true only when every returned JPEG has
-measured selection timing; scan-only results leave it false. Scan-only frames
-add no presented evidence.
-No candidates means an empty `frames` array with no panel, not proof of no event.
+By default, Urma compares every frame with the first frame of the current still
+period: a state that holds for at least 100 ms within the `survey.stillNoise`
+tolerance. Moving content, such as animation, video playback, or scrolling, has
+no still period. It is reported in `survey.busyIntervals` (the five longest) and
+`survey.busyMs`, and changes inside it are not localized. Discover a narrower
+range or request frames there. Very small or low-quality changes can be missed,
+and very low-quality encodes can report changes that are only compression noise.
+
+`survey.fallbackReason` is set when Urma samples the range instead:
+
+| `fallbackReason` | Cause | What to try |
+| --- | --- | --- |
+| `many-changes` | More changes than `maxFrames` can cover. | Narrow the range or add `excludeRegions`. |
+| `mostly-changing` | More than half of the range is moving. | Narrow the range or add `excludeRegions`. |
+| `range-too-long` | Comparing every frame would take too long, so keyframes are sampled. | Narrow the range. |
+| `keyframes-requested` | `keyframeAssist` was set. | Omit it. |
+
+A sampled survey can miss a change that appears and reverts between samples.
+`survey.largestGapMs` is the longest span without a sample.
+
+Candidates are ranked by how much of the frame changed and returned in time
+order. `candidateCount` and `omittedCandidateCount` show what the budget left
+out. Each candidate reports:
+
+- `observedPresentationTimeMs`: the first analyzed frame showing the change.
+- `comparedFromPresentationTimeMs`: the earlier frame it was compared with.
+- `exactFrame`: `true` means the change first appears at the observed frame;
+  `false` means it happened somewhere between the two times.
+- `changedPixelRatio` and `largestRegion`, with a padded `suggestedCrop`. Request
+  `diffHints` for every region.
+
+`decodedAnalysisFrames` counts the analysis frames used. Returned JPEGs follow
+ordinary frame selection and can include `selectedFrame`;
+`provenance.selectedFramePtsAvailable` is true only when all of them do.
+
+Use `excludeRegions` for areas that change constantly, such as a webcam overlay,
+clock, or game HUD. The result lists them in `excludedRegions`. Returned images
+are not masked, but changes inside an excluded region cannot be found. If most changes touch one small area,
+`survey.suggestedExcludeRegion` proposes it; Urma never excludes it on its own.
+
+Streamed (HLS) sources cover at most 60 seconds per call unless the range is
+already cached. A longer range fails with `INVALID_SOURCE` before downloading.
+
+Analysis frames are not presented evidence. An empty `frames` array means no
+candidate was found, not that nothing happened.
 
 ### Crops, rulers, change hints, and grouping
 
@@ -336,40 +361,27 @@ canonical frame resources remain unannotated. Individual ruler previews are
 1,360 × 832 pixels; ruler panels are at most 1,600 × 876 pixels.
 
 `diffHints` compares adjacent successful frames in request order, including
-reverse-time requests; cadence comparisons stay within the current page.
-Regions use source-frame percentage coordinates and padded `suggestedCrop`
-values. Overall and per-region `changedPixelRatio` values divide changed pixels
-by the entire analysis image; `density` divides them by the region's box area.
-A pixel counts as changed at a difference of at least 12 in any RGB channel.
-At most 16 regions are returned;
-omitted counts and pixel fractions are reported. For crops, boxes map back to
-the full displayed frame, while ratios describe the cropped analysis area.
-`sourceCrop` identifies that area. Incompatible grids or crops produce an
-unavailable comparison with a reason. Analysis uses a grid up to 256 × 144 and
-approximates the displayed aspect ratio. The geometry is unsupported if the grid
-would introduce more than 5% aspect-ratio error or the source rotation is not a
-multiple of 90 degrees. Encoding, scaling, and block boundaries can enlarge,
-merge, or miss changes. Crop suggestions provide context around each region.
+reverse-time requests; cadence comparisons stay within the current page. It
+returns up to 16 regions in full-frame percentage coordinates, each with a padded
+`suggestedCrop`, and reports what was omitted. A pixel counts as changed when any
+RGB channel differs by at least 12. `changedPixelRatio` is relative to the whole
+analyzed area (`sourceCrop`), and `density` to the region's box. Frames that
+cannot be compared return an unavailable result with a reason. Encoding and
+scaling can enlarge, merge, or miss changes.
 
-`deduplicate` groups images for presentation only. All original observations,
-timestamps, canonical resources, crop scopes, and sampling gaps remain.
-Groups use their first representative and require compatibility with every
-member, preventing chains of approximate matches. Different artifacts group
-only without resampling when pixels are identical or differ by a uniform offset
-of at most two levels per color channel. Local differences keep frames separate.
-For larger images, different artifacts group only when their decoded pixels
-match exactly at full resolution and their dimensions and sample aspect ratios
-agree. This match reports `fullResolutionVerification`. Distinct artifacts
-above the analysis pixel limit remain separate.
-A uniform brightness shift can still have meaning; similarity is not semantic equality.
+`deduplicate` groups near-identical images for presentation only. Every
+observation, timestamp, frame resource, crop, and sampling gap remains. Frames
+group only when each matches every other member. Small images may differ by a
+uniform offset of at most two levels per color channel; larger images must match
+exactly, which is reported as `fullResolutionVerification`. Local differences
+keep frames separate. A uniform brightness shift can still matter, so
+a group does not mean the frames are semantically equal.
 
-`deduplication` reports counts and groups with representative and member indexes,
-requested times, source/snapshot identity, artifact/resource links, measurements,
-and panel mappings. Explicit member indexes are zero-based request positions;
-original panel `cells[].index` is one-based. Cadence indexes remain schedule
-indexes; `panelIndex` is a one-based tile index, or `null` without a panel.
-Resource reads and grouping
-add no temporal observations. Membership metadata can outweigh image savings.
+`deduplication` reports counts and groups with representative and member
+indexes, requested times, resource links, and panel mappings. Member indexes are
+zero-based request positions, while panel `cells[].index` is one-based. Cadence
+indexes remain schedule indexes; `panelIndex` is a one-based tile index, or
+`null` without a panel. Group metadata can outweigh the image savings.
 
 ## Resources and evidence semantics
 
@@ -392,8 +404,8 @@ response count. Overview times are `nominal`; frame times are `requested`.
 Explicit points use the whole-video interval; bursts use their requested range;
 cadence pages use the full schedule but only that page's successful slots.
 A page with no successes leaves the whole schedule interval as a gap.
-Refinement additionally reports investigation-wide gaps. Discovery scan gaps
-use `decoded-presentation-floor-ms`, separately from retrieved candidate gaps.
+Refinement additionally reports investigation-wide gaps. Discovery reports its
+analysis coverage separately in `discovery.survey`.
 None of these reports establishes continuous visual coverage.
 
 ## Limits and errors
@@ -404,13 +416,9 @@ to 32 MiB; oversized state resources fail rather than returning truncated JSON.
 Embedded captions and visual analysis have 15-second deadlines or the smaller
 media timeout. Long inputs can still require substantial decoding or demuxing.
 
-Visual analysis allows two concurrent jobs, one decoder/filter thread per job,
-an 8,388,608-pixel input-frame cap, and 64 MiB per native allocation. Scan output
-is capped at 240 × 256 × 144 × 3 bytes (25.3125 MiB). Hints and grouping payloads
-each have a 128 KiB ceiling; grouping allows at most 12 observations and 66
-pairwise comparisons per response. These limits do not cap total process memory.
-`maxFrames` limits output frames, not hidden decoding before the requested range.
-An analysis error or cancellation before presentation commits no new observations.
+Visual analysis runs at most two jobs at a time and accepts input frames up to
+8,388,608 pixels. An analysis error or cancellation before presentation records
+no new observations. These limits do not cap total process memory.
 
 Tool execution failures return `isError: true` with a JSON text object containing
 `code`, `retryable`, and `detail`. Cadence pages can return mixed slot outcomes.

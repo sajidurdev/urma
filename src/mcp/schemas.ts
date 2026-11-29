@@ -111,30 +111,29 @@ const deduplication = z.object({
   })).max(12),
 });
 const presentationMs = z.number().nonnegative().max(Number.MAX_SAFE_INTEGER);
+const box = z.object({ x: z.number().min(0).max(100), y: z.number().min(0).max(100), w: z.number().min(0).max(100), h: z.number().min(0).max(100) });
 const discovery = z.object({
-  policy: z.literal("visual-transition-v1"), sourceRef: sourceRefSchema, sourceRevision: z.string().max(256),
+  policy: z.literal("visual-transition-v3"),
   semanticInterpretation: z.literal(false), continuousObservation: z.literal(false),
   coordinateSpace: z.literal("individual-displayed-source"),
-  interval, scanInterval: interval, analysis: analysisDimensions,
-  scanWindows: z.array(z.object({ startMs: presentationMs, endMs: presentationMs,
-    maxFrames: z.number().int().min(1).max(240), emittedFrames: z.number().int().min(0).max(240),
-    presentationTimesMs: z.array(presentationMs).max(240) })).max(8).optional(),
-  unobservedIntervals: z.array(z.object({ startMs: presentationMs, endMs: presentationMs })).max(241).optional(),
-  budget: z.number().int().min(1).max(12), maxFrames: z.number().int().min(4).max(240), maxScanMs: z.number().int().min(1).max(30000),
-  decodedAnalysisFrames: z.number().int().nonnegative().max(240), fineFrameCount: z.number().int().nonnegative().max(240),
-  keyframeAssisted: z.boolean(), coarsePresentationTimesMs: z.array(presentationMs).max(24),
-  presentationTimesMs: z.array(presentationMs).max(240), candidateCount: z.number().int().nonnegative().max(239),
-  omittedCandidateCount: z.number().int().nonnegative().max(239),
+  interval, analysis: analysisDimensions,
+  minRegionRatio: z.number().positive().max(1),
+  excludedRegions: z.array(cropCoordinates).max(8),
+  budget: z.number().int().min(1).max(12), maxFrames: z.number().int().min(4).max(240),
+  decodedAnalysisFrames: z.number().int().nonnegative().max(240),
+  survey: z.object({ mode: z.enum(["every-frame", "decoded-stride", "keyframes"]), stillNoise: z.number().positive().max(1).nullable(),
+    samples: z.number().int().nonnegative().max(240).nullable(), strideMs: presentationMs.nullable(), largestGapMs: presentationMs.nullable(),
+    busyIntervals: z.array(z.object({ startMs: presentationMs, endMs: presentationMs })).max(5).nullable(), busyMs: presentationMs.nullable(),
+    flaggedIntervals: z.number().int().nonnegative().max(239),
+    fallbackReason: z.enum(["many-changes", "mostly-changing", "range-too-long", "keyframes-requested"]).nullable(),
+    suggestedExcludeRegion: cropCoordinates.nullable() }),
+  candidateCount: z.number().int().nonnegative().max(479), omittedCandidateCount: z.number().int().nonnegative().max(479),
   candidates: z.array(z.object({ requestedAtMs: ms, observedPresentationTimeMs: presentationMs,
-    comparedFromPresentationTimeMs: presentationMs, sceneScore: z.number().min(0).max(100), delta: visualDelta })).max(12),
-  frameLimitReached: z.boolean(), rangeLimited: z.boolean(),
-  scanSamplingGaps: samplingGaps.extend({ timestampBasis: z.literal("decoded-presentation-floor-ms") }),
-  provenance: z.object({ method: z.literal("ffmpeg-rgb24-scdet"), transportArtifactId: artifactIdSchema.nullable(),
-    transportArtifactIds: z.array(artifactIdSchema).max(9).optional(),
-    ffmpegVersion: z.string().max(512).nullable(),
-    timeline: z.literal("container-origin-relative"), ffmpegSceneThreshold: z.number().positive().max(100),
-    minChangedRatio: z.number().positive().max(1), decoderThreads: z.literal(1), maxInputPixels: z.literal(8388608),
-    maxWallMs: z.number().int().positive().max(15000), selectedFramePtsAvailable: z.boolean() }),
+    comparedFromPresentationTimeMs: presentationMs, exactFrame: z.boolean(), changedPixelRatio: z.number().min(0).max(1),
+    largestRegion: box.extend({ changedPixelRatio: z.number().min(0).max(1), suggestedCrop: box }).nullable() })).max(12),
+  provenance: z.object({ method: z.literal("ffmpeg-rgb24-freezedetect"), transportArtifactIds: z.array(artifactIdSchema).max(9),
+    ffmpegVersion: z.string().max(512).nullable(), timeline: z.literal("container-origin-relative"),
+    selectedFramePtsAvailable: z.boolean() }),
 });
 
 const overviewProvenance = z.object({
@@ -490,6 +489,14 @@ const cadenceRequest = z
     message: "Cadence schedule requires endMs > startMs",
   });
 
+// Rejected by name: an ignored 0.3.x threshold would change results without any sign.
+const removedOptionMessages = new Set<string>();
+const removedOption = (name: string, advice: string) => {
+  const message = `${name} was removed in 0.4.0; ${advice}`;
+  removedOptionMessages.add(message);
+  return z.never({ error: message }).optional();
+};
+
 const frameRequest = z.discriminatedUnion("kind", [
   pointsRequest,
   burstRequest,
@@ -501,8 +508,11 @@ const frameRequest = z.discriminatedUnion("kind", [
     { message: "Refinement range requires endMs > startMs" }),
   z.object({ kind: z.literal("discover"), startMs: ms.optional(), endMs: ms.optional(),
     budget: z.number().int().min(1).max(12), maxFrames: z.number().int().min(4).max(240).optional(),
-    maxScanMs: z.number().int().min(1).max(30000).optional(), sceneThreshold: z.number().positive().max(100).optional(),
-    minChangedRatio: z.number().positive().max(1).optional(), keyframeAssist: z.boolean().optional(),
+    minRegionRatio: z.number().positive().max(1).optional(),
+    keyframeAssist: z.boolean().optional(), excludeRegions: z.array(cropCoordinates).max(8).optional(),
+    maxScanMs: removedOption("maxScanMs", "omit it and narrow startMs/endMs to bound the analysis"),
+    sceneThreshold: removedOption("sceneThreshold", "omit it or use minRegionRatio"),
+    minChangedRatio: removedOption("minChangedRatio", "omit it or use minRegionRatio"),
   }).refine((request) => request.startMs === undefined || request.endMs === undefined || request.endMs > request.startMs,
     { message: "Discovery range requires endMs > startMs" }),
 ]);
@@ -527,7 +537,12 @@ const framesSelectionInput = z.xor([
     request: z.never().optional(),
     cursor: z.string().max(1024),
   }),
-]);
+], {
+  // Without this the union reports only "Invalid input".
+  error: (issue) => issue.code === "invalid_union"
+    ? issue.errors.flat().find((nested) => removedOptionMessages.has(nested.message))?.message
+    : undefined,
+});
 
 export const framesInput = framesBaseInput.and(framesSelectionInput).superRefine((value, context) => {
   const hasCursor = value.cursor !== undefined;

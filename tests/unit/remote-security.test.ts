@@ -597,3 +597,45 @@ test("remote operation context is required instead of an unverified worker claim
     /local Safe Proxy/u,
   );
 });
+
+// A killed child resets its sockets; an unhandled 'error' would end the whole server
+for (const phase of ["during DNS resolution", "after the tunnel opens"] as const) {
+  test(`Safe Proxy survives a client connection reset ${phase}`, async (t) => {
+    let beginLookup!: () => void;
+    let releaseLookup!: () => void;
+    const lookupStarted = new Promise<void>((resolve) => {
+      beginLookup = resolve;
+    });
+    const lookupGate = new Promise<void>((resolve) => {
+      releaseLookup = resolve;
+    });
+    const fixture = await listenTcp((socket) => socket.on("error", () => {}));
+    t.after(() => fixture.server.close());
+    const proxy = new SafeProxy({
+      lookup: async () => {
+        beginLookup();
+        if (phase === "during DNS resolution") await lookupGate;
+        return [{ address: "93.184.216.34", family: 4 }];
+      },
+      dial: () => connect({ host: "127.0.0.1", port: fixture.port, family: 4 }),
+    });
+    t.after(() => proxy.close());
+    t.after(() => releaseLookup());
+    const endpoint = new URL(await proxy.start());
+    const downstream = connect(Number(endpoint.port), "127.0.0.1");
+    downstream.on("error", () => {});
+    await once(downstream, "connect");
+    downstream.write("CONNECT reset.example.test:443 HTTP/1.1\r\nHost: reset.example.test:443\r\n\r\n");
+    if (phase === "during DNS resolution") await lookupStarted;
+    else await once(downstream, "data");
+    downstream.resetAndDestroy();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    releaseLookup();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+
+    const next = connect(Number(endpoint.port), "127.0.0.1");
+    next.on("error", () => {});
+    await once(next, "connect");
+    next.destroy();
+  });
+}
