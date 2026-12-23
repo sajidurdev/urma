@@ -347,16 +347,24 @@ and very low-quality encodes can report changes that are only compression noise.
 | --- | --- | --- |
 | `many-changes` | More changes than `maxFrames` can cover. | Narrow the range or add `excludeRegions`. |
 | `mostly-changing` | More than half of the range is moving. | Narrow the range or add `excludeRegions`. |
-| `range-too-long` | Comparing every frame would take too long, so keyframes are sampled. | Narrow the range. |
+| `range-too-long` | Comparing every frame would take too long, so keyframes spread over the range are sampled. | Narrow the range. |
 | `keyframes-requested` | `keyframeAssist` was set. | Omit it. |
 
 A sampled survey can miss a change that appears and reverts between samples.
+Its candidates are the largest change in each equal part of the range, so the frames
+cover all of it. `changeTimesMs` then lists only those candidates; one with
+`exactFrame: false` changed somewhere between two samples.
 `survey.largestGapMs` is the longest span without a sample.
 
-Candidates are ranked by how much of the frame changed and returned in time
-order. `candidateCount` and `omittedCandidateCount` show what the budget left
-out, and `changeTimesMs` lists the time of every change found, so any of them
-can be requested with `points`.
+How long a range can be depends on the computer, the resolution, and the content;
+a scan takes up to 40 seconds. On a 12-thread desktop, 20 minutes of 1080p at 30
+frames per second took about 20 seconds. For every change in a longer video, scan
+it in consecutive ranges.
+
+Otherwise candidates are ranked by how much of the frame changed. They are returned in
+time order. `candidateCount` and `omittedCandidateCount` show what the budget left
+out. When every frame was compared, `changeTimesMs` lists the time of every change
+found, so any of them can be requested with `points`.
 
 #### Edited and camera footage
 
@@ -463,8 +471,8 @@ None of these reports establishes continuous visual coverage.
 [Configurable acquisition and schedule limits](../README.md#acquisition-limits)
 bound media work. Inline image responses are limited to 8 MiB and resource reads
 to 32 MiB; oversized state resources fail rather than returning truncated JSON.
-Embedded captions and visual analysis have 15-second deadlines or the smaller
-media timeout. Long inputs can still require substantial decoding or demuxing.
+Discovery has a 40-second deadline, and embedded captions and other visual
+analysis 15 seconds, or the smaller media timeout. Long inputs can still require substantial decoding or demuxing.
 
 Visual analysis runs at most two jobs at a time and accepts input frames up to
 35,651,584 pixels (8192 × 4352). An analysis error or cancellation before presentation records

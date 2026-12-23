@@ -9,7 +9,7 @@ import { analyzeVisualDelta, type VisualDelta } from "../core/visual-delta.js";
 import { checkLocalVideo, readLocalVideo } from "../sources/local.js";
 import type { ResolvedSource } from "../sources/types.js";
 import type { UrmaStore } from "../store/store.js";
-import { Ffmpeg, type RgbFrame } from "../subprocess/ffmpeg.js";
+import { Ffmpeg, MAX_SCAN_MS, type RgbFrame } from "../subprocess/ffmpeg.js";
 import { Ffprobe } from "../subprocess/ffprobe.js";
 import { collectBinaryVersions } from "../subprocess/versions.js";
 import { FrameAcquirer, mediaForGlobalTimestamp } from "./frames.js";
@@ -17,7 +17,7 @@ import { chooseFrameTransport } from "./transport-policy.js";
 import { parseStoredVideoCoverage } from "./video-timing.js";
 import { probedAnalysisDimensions, VisualAnalyzer } from "./visual-analysis.js";
 
-export const DISCOVERY_VERSION = "visual-transition-v4";
+export const DISCOVERY_VERSION = "visual-transition-v5";
 export type DiscoveryRequest = Readonly<{
   kind: "discover"; startMs?: number | undefined; endMs?: number | undefined;
   budget: number; maxFrames?: number | undefined; minRegionRatio?: number | undefined;
@@ -25,16 +25,21 @@ export type DiscoveryRequest = Readonly<{
 }>;
 export const MAX_EXCLUDED_REGIONS = 8;
 /**
- * Above this many decoded source pixels a sequential pass cannot finish in the analysis deadline.
- * Decode speed depends heavily on content: on one thread, real YouTube 1080p60 h264 ran at about
- * 1.4e9 px/s (5 s per minute) and synthetic static screens at about 4.7e9 px/s. Below this gate the
- * pass is attempted with a time cap; slow content near the gate times out and falls back.
+ * Decode speed depends on the content and the computer: on one thread, real YouTube 1080p60 h264 ran
+ * at about 1.4e9 px/s and synthetic static screens at about 4.7e9 px/s. Ranges with more source pixels
+ * than PROBE_ABOVE_PIXELS are timed on a TIMED_PIXELS piece first, so a hopeless pass is not started.
  */
-export const SEQUENTIAL_SURVEY_PIXELS = 40_000_000_000;
+const PROBE_ABOVE_PIXELS = 20_000_000_000, TIMED_PIXELS = 2_000_000_000;
+/** One piece only suggests the speed of the rest, so a pass is skipped only when clearly too slow. */
+const PROBE_MARGIN = 1.2;
+/** Leaves room for returning the frames within a client's usual 60 s tool limit. */
+const DISCOVERY_DEADLINE_MS = MAX_SCAN_MS;
+/** Keyframes read at once when jumping through a range that is too long to decode. */
+const JUMP_JOBS = 4;
 /** Longest range discovery downloads from a streamed source in one call. */
 export const MAX_STREAMED_RANGE_MS = 60_000;
 /** Time kept back from the every-frame pass so a sampled survey can still run if it times out. */
-const FALLBACK_RESERVE_MS = 5_000;
+const FALLBACK_RESERVE_MS = 10_000;
 /**
  * Mean absolute difference (0-1) a frame may have from the start of its still period and still count
  * as unchanged. Measured: ignores a moving mouse cursor and CRF 23 keyframe re-encoding; detects a
@@ -176,6 +181,23 @@ export class DiscoveryAcquirer {
         return { emitted: result.length, frames: inRange(result, offset,
           (time) => afterMs === undefined ? time >= scanStart : time > afterMs, scanEnd) };
       };
+      // Reads one keyframe near each of `count` even points, so the cost does not grow with the range.
+      const jump = async (count: number): Promise<RgbFrame[]> => {
+        const found = new Map<number, RgbFrame>();
+        let next = 0;
+        const worker = async () => {
+          for (let index = next++; index < count; index = next++) {
+            const [frame] = await ffmpeg.rgbFrames(mediaPath, dimensions, { seekMs: startMs + spanMs * index / count, endMs,
+              maxFrames: 1, nearestKeyframe: true, timeoutMs: budget.remainingMs(), ...(masks.length ? { masks } : {}) }, budget.signal);
+            if (frame && frame.presentationTimeMs >= startMs && frame.presentationTimeMs < endMs) found.set(frame.presentationTimeMs, frame);
+          }
+        };
+        const settled = await Promise.allSettled(Array.from({ length: JUMP_JOBS }, worker));
+        const failed = settled.find((outcome) => outcome.status === "rejected");
+        if (failed) throw failed.reason;
+        decoded += found.size;
+        return [...found.values()].sort((a, b) => a.presentationTimeMs - b.presentationTimeMs);
+      };
       const compare = (before: RgbFrame, after: RgbFrame, exactFrame: boolean): Transition =>
         ({ before, after, exactFrame, delta: analyzeVisualDelta(before.rgb, after.rgb, dimensions) });
       const qualifies = (transition: Transition) => (transition.delta.regions[0]?.changedPixelRatio ?? 0) >= minRegionRatio;
@@ -199,12 +221,11 @@ export class DiscoveryAcquirer {
       // Set when moving content is described by its camera cuts instead of by sampled differences.
       let shotStartsMs: number[] | null = null;
       const pixels = spanMs / 1000 * fps * Number(stream.width) * Number(stream.height);
-      if (!(pixels <= SEQUENTIAL_SURVEY_PIXELS)) fallbackReason ??= "range-too-long";
 
       // Every-frame pass: one sequential decode compares each frame with the start of its still
       // period, so a change is found at the first frame that shows it, however brief.
-      const passTimeoutMs = budget.remainingMs() - FALLBACK_RESERVE_MS;
-      if (passTimeoutMs < 1_000) fallbackReason ??= "range-too-long";
+      const passTimeoutMs = () => budget.remainingMs() - FALLBACK_RESERVE_MS;
+      if (passTimeoutMs() < 1_000) fallbackReason ??= "range-too-long";
       let pass: Awaited<ReturnType<Ffmpeg["rgbChanges"]>> | null = null;
       let passOffset = 0;
       let passSampleFrames: RgbFrame[] | null = null;
@@ -218,11 +239,18 @@ export class DiscoveryAcquirer {
         const branchCap = Math.max(1, Math.floor((maxFrames - 2 * passSamples - 2) / 2));
         const { input, inputSeek, offset } = await locate(startMs, endMs);
         passOffset = offset;
+        const compareFrames = (fromMs: number, toMs: number, branchCap: number) => ffmpeg.rgbChanges(input, dimensions, {
+          seekMs: inputSeek + fromMs, endMs: inputSeek + toMs, maxFrames: cap, timeoutMs: passTimeoutMs(),
+          noise: STILL_NOISE, minStillMs: MIN_STILL_MS, sampleStrideMs: passStrideMs, branchCap, cuts: true, ...(masks.length ? { masks } : {}),
+        }, budget.signal);
         try {
-          pass = await ffmpeg.rgbChanges(input, dimensions, {
-            seekMs: inputSeek, endMs: inputSeek + spanMs, maxFrames: cap, timeoutMs: passTimeoutMs,
-            noise: STILL_NOISE, minStillMs: MIN_STILL_MS, sampleStrideMs: passStrideMs, branchCap, cuts: true, ...(masks.length ? { masks } : {}),
-          }, budget.signal);
+          if (pixels > PROBE_ABOVE_PIXELS) {
+            const share = TIMED_PIXELS / pixels;
+            const started = performance.now();
+            decoded += (await compareFrames(spanMs * (0.5 - share / 2), spanMs * (0.5 + share / 2), 1)).emitted;
+            if ((performance.now() - started) / share > PROBE_MARGIN * passTimeoutMs()) fallbackReason = "range-too-long";
+          }
+          if (fallbackReason === null) pass = await compareFrames(0, spanMs, branchCap);
         } catch (error) {
           // Only this pass's own time cap falls back; cancellation and the job deadline still fail the call.
           if (!(error instanceof UrmaError && error.code === "MEDIA_ACQUISITION_TIMEOUT") || budget.signal.aborted) throw error;
@@ -284,7 +312,9 @@ export class DiscoveryAcquirer {
           samples = passSampleFrames;
           strideMs = passStrideMs;
         } else {
-          samples = (await scan(startMs, endMs, Math.min(surveyFrames, maxFrames - decoded), { strideMs, keyframes: mode === "keyframes" })).frames;
+          samples = fallbackReason === "range-too-long" && source.kind === "local"
+            ? await jump(surveyFrames)
+            : (await scan(startMs, endMs, Math.min(surveyFrames, maxFrames - decoded), { strideMs, keyframes: mode === "keyframes" })).frames;
           // Fewer than two keyframes cannot reveal a change; decode the range instead.
           if (mode === "keyframes" && samples.length < 2 && maxFrames - decoded >= 2) {
             mode = "decoded-stride";
@@ -327,7 +357,10 @@ export class DiscoveryAcquirer {
         // and following each would spend the whole budget on one interval.
         return await refine(found.sort(byRank)[0]!, pending);
       };
-      const selected = flagged.slice(0, request.budget);
+      // Samples of a long or busy range differ almost everywhere, and the largest differences can sit
+      // close together. Take the largest from each part so the frames cover the whole range.
+      const selected = survey!.samples === null ? flagged.slice(0, request.budget)
+        : spreadOut(flagged, startMs, endMs, request.budget);
       const refined: Transition[] = [];
       for (const [index, transition] of selected.entries()) refined.push(...await refine(transition, selected.length - index));
       const seen = new Set<number>();
@@ -355,7 +388,8 @@ export class DiscoveryAcquirer {
         selection: shots ? "shots" as const : "changes" as const,
         shots,
         // Every change found, not only the ones returned as frames, so none is hidden by the budget.
-        changeTimesMs: shots ? [] : [...new Set(flagged.map((transition) => Math.floor(transition.after.presentationTimeMs)))].sort((a, b) => a - b),
+        // Between samples only the refined changes have a known time; the rest are counted, not timed.
+        changeTimesMs: shots ? [] : [...new Set((survey!.samples === null ? flagged : unique).map((transition) => Math.floor(transition.after.presentationTimeMs)))].sort((a, b) => a - b),
         candidates: kept.map((transition) => {
           const region = transition.delta.regions[0];
           return {
@@ -374,13 +408,23 @@ export class DiscoveryAcquirer {
       };
       if (Buffer.byteLength(JSON.stringify(result)) > 128 * 1024) throw new UrmaError("OUTPUT_LIMIT_EXCEEDED", "Discovery hints exceed the 128 KiB analysis payload budget; lower the candidate budget");
       return result;
-    });
+    }, DISCOVERY_DEADLINE_MS);
     return source.kind === "local" ? await readLocalVideo(source, this.config, survey) : await survey();
   }
 }
 
 function longest(busy: readonly { startMs: number; endMs: number }[]) {
   return [...busy].sort((a, b) => (b.endMs - b.startMs) - (a.endMs - a.startMs) || a.startMs - b.startMs).slice(0, 5);
+}
+
+/** The first item of each of `count` equal parts of the range, then the first of what is left. */
+function spreadOut(ranked: readonly Transition[], startMs: number, endMs: number, count: number): Transition[] {
+  const parts = new Set<number>();
+  const first = ranked.filter(({ after }) => {
+    const part = Math.min(count - 1, Math.floor((after.presentationTimeMs - startMs) / (endMs - startMs) * count));
+    return parts.has(part) ? false : (parts.add(part), true);
+  });
+  return [...first, ...ranked.filter((item) => !first.includes(item))].slice(0, count);
 }
 
 /** Cut times inside the range, without the first decoded frame and without bursts. */

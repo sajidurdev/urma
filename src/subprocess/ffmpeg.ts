@@ -1,3 +1,4 @@
+import { availableParallelism } from "node:os";
 import path from "node:path";
 import { readFile, rm, stat, open } from "node:fs/promises";
 import type { UrmaConfig } from "../config.js";
@@ -63,6 +64,15 @@ const MAX_DECODE_PIXELS = String(8192 * 4352);
  */
 const CUT_SELECT = "st(1,gt(scene,0.1)*gt(scene,3*ld(0)));st(0,0.75*ld(0)+0.25*scene);ld(1)";
 const MAX_LOGGED_CUTS = 2_000;
+/**
+ * Joined clips can change size or colour settings partway. FFmpeg would rebuild the filters there and
+ * restart their frame counts and history; the scale filter that every analysis starts with adapts instead.
+ */
+const KEEP_FILTERS = ["-reinit_filter", "0"];
+/** Decoding is most of the work of a scan. Half the processor at most, since two scans can run at once. */
+const SCAN_THREADS = String(Math.max(1, Math.min(4, Math.floor(availableParallelism() / 2))));
+/** Longest single scan; discovery's own deadline is not longer. */
+export const MAX_SCAN_MS = 40_000;
 const MAX_DECODE_ALLOCATION = String(128 * 1024 * 1024);
 /** PQ and HLG pictures look grey and flat unless mapped down to the range a JPEG holds. */
 function toneMap(transfer: string): string {
@@ -409,11 +419,11 @@ export class Ffmpeg {
     if (!Number.isSafeInteger(options.maxFrames) || options.maxFrames < 2 || options.maxFrames > 240 ||
       ![width, height].every((value) => Number.isSafeInteger(value) && value >= 4 && value % 4 === 0) || width > 256 || height > 144 ||
       !Number.isFinite(options.seekMs) || options.seekMs < 0 || !Number.isFinite(options.endMs) || options.endMs <= options.seekMs ||
-      !Number.isSafeInteger(options.timeoutMs) || options.timeoutMs < 1 || options.timeoutMs > 15_000 ||
+      !Number.isSafeInteger(options.timeoutMs) || options.timeoutMs < 1 || options.timeoutMs > MAX_SCAN_MS ||
       !(options.noise > 0 && options.noise < 1) || !(options.minStillMs > 0) || !validMasks(options.masks, width, height) ||
       (options.sampleStrideMs !== undefined && !(options.sampleStrideMs > 0)) ||
       (options.branchCap !== undefined && !(Number.isSafeInteger(options.branchCap) && options.branchCap >= 1))) {
-      throw new UrmaError("INVALID_SOURCE", "Change analysis requires a 4px grid within 256x144, 2-240 frames, ordered finite seek bounds, noise in (0,1), a positive still duration and a 1-15000 ms timeout");
+      throw new UrmaError("INVALID_SOURCE", "Change analysis requires a 4px grid within 256x144, 2-240 frames, ordered finite seek bounds, noise in (0,1), a positive still duration and a 1-40000 ms timeout");
     }
     await verifyRuntimeTool(this.config, "ffmpeg");
     const mediaInput = await subprocessMediaInput(media, this.remoteContext);
@@ -449,8 +459,8 @@ export class Ffmpeg {
     const result = await this.runner(this.config.ffmpeg, [
       ...mediaInput.args, "-v", "info", "-copyts", "-start_at_zero",
       "-max_alloc", MAX_DECODE_ALLOCATION,
-      "-threads", "1", "-filter_threads", "1", "-max_pixels", MAX_DECODE_PIXELS,
-      ...seek.args,
+      "-threads", SCAN_THREADS, "-filter_threads", "1", "-max_pixels", MAX_DECODE_PIXELS,
+      ...KEEP_FILTERS, ...seek.args,
       "-i", mediaInput.input,
       "-filter_complex_threads", "1", "-filter_complex", graph, "-map", "[out]",
       "-an", "-sn", "-dn",
@@ -505,18 +515,19 @@ export class Ffmpeg {
     media: string,
     dimensions: AnalysisDimensions,
     options: Readonly<{ seekMs: number; endMs: number; maxFrames: number; keyframes?: boolean;
-      timeoutMs: number; strideMs?: number; afterMs?: number; masks?: readonly AnalysisMask[] }>,
+      /** Start at the keyframe the container's index gives for seekMs, whatever its exact time. */
+      nearestKeyframe?: boolean; timeoutMs: number; strideMs?: number; afterMs?: number; masks?: readonly AnalysisMask[] }>,
     signal?: AbortSignal,
   ): Promise<RgbFrame[]> {
     const { width, height } = dimensions;
     if (!Number.isSafeInteger(options.maxFrames) || options.maxFrames < 1 || options.maxFrames > 240 ||
       ![width, height].every((value) => Number.isSafeInteger(value) && value >= 4 && value % 4 === 0) || width > 256 || height > 144 ||
       !Number.isFinite(options.seekMs) || options.seekMs < 0 || !Number.isFinite(options.endMs) || options.endMs <= options.seekMs ||
-      !Number.isSafeInteger(options.timeoutMs) || options.timeoutMs < 1 || options.timeoutMs > 15_000 ||
+      !Number.isSafeInteger(options.timeoutMs) || options.timeoutMs < 1 || options.timeoutMs > MAX_SCAN_MS ||
       (options.strideMs !== undefined && (!Number.isFinite(options.strideMs) || options.strideMs <= 0)) ||
       (options.afterMs !== undefined && (!Number.isFinite(options.afterMs) || options.afterMs >= options.endMs)) ||
       !validMasks(options.masks, width, height)) {
-      throw new UrmaError("INVALID_SOURCE", "RGB analysis requires a 4px grid within 256x144, 1-240 frames, ordered finite seek bounds, a positive stride and a 1-15000 ms timeout");
+      throw new UrmaError("INVALID_SOURCE", "RGB analysis requires a 4px grid within 256x144, 1-240 frames, ordered finite seek bounds, a positive stride and a 1-40000 ms timeout");
     }
     await verifyRuntimeTool(this.config, "ffmpeg");
     const mediaInput = await subprocessMediaInput(media, this.remoteContext);
@@ -527,7 +538,9 @@ export class Ffmpeg {
       ...(options.afterMs === undefined ? [] : [`gt(t\\,${seconds(options.afterMs)})`]),
       ...(options.strideMs === undefined ? [] : [`(isnan(prev_selected_t)+gte(t-prev_selected_t\\,${seconds(options.strideMs)}))`]),
     ];
-    const seek: SeekPlan = options.seekMs > 0
+    const seek: SeekPlan = options.nearestKeyframe
+      ? { args: ["-noaccurate_seek", "-ss", seekSeconds(options.seekMs)], trim: false }
+      : options.seekMs > 0
       ? await this.seekPlan(media, mediaInput, options.seekMs, signal, options.timeoutMs)
       : { args: [], trim: false };
     const select = (seek.trim ? `trim=start=${seconds(options.seekMs)},` : "") +
@@ -535,9 +548,9 @@ export class Ffmpeg {
     const result = await this.runner(this.config.ffmpeg, [
       ...mediaInput.args, "-v", "info", "-copyts", "-start_at_zero",
       "-max_alloc", MAX_DECODE_ALLOCATION,
-      "-threads", "1", "-filter_threads", "1", "-max_pixels", MAX_DECODE_PIXELS,
-      ...(options.keyframes ? ["-skip_frame", "nokey"] : []),
-      ...seek.args,
+      "-threads", options.nearestKeyframe ? "1" : SCAN_THREADS, "-filter_threads", "1", "-max_pixels", MAX_DECODE_PIXELS,
+      ...(options.keyframes || options.nearestKeyframe ? ["-skip_frame", "nokey"] : []),
+      ...KEEP_FILTERS, ...seek.args,
       "-i", mediaInput.input,
       "-map", "0:V:0", "-to", seconds(options.endMs), "-vf",
       `${select}${analysisScale(width, height, options.masks)},showinfo`,

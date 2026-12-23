@@ -169,7 +169,7 @@ test("MCP v2 exposes exactly five bounded tools and investigation-scoped artifac
     ],
     get_frames: [
       "ceebb1ae5f3f3b431374bec44df3e06e57be6c478f75f6b0c99f3a319e2c4a22",
-      "abb07abd5304b8e1f1958ad78776c34bb3543ed21f2bda967e1f5835609f76a9",
+      "b31d155929373419c8ac355d8474e9467b3d4c3666ea70c19defbc6fc16666ea",
     ],
   } as const;
   for (const tool of tools.tools) {

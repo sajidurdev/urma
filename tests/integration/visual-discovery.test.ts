@@ -322,10 +322,63 @@ test("an every-frame pass that exceeds its time cap falls back to a keyframe sur
     throw new UrmaError("MEDIA_ACQUISITION_TIMEOUT", "ffmpeg exceeded its timeout");
   });
   const result = await app.evidence.discovery.get(source, inspection.investigationRef, { kind: "discover", budget: 2 });
-  assert(cap > 0 && cap <= 10_000, "the pass keeps time back for the fallback");
+  assert(cap > 0 && cap <= 30_000, "the pass keeps time back for the fallback");
   assert.equal(result.survey.mode, "keyframes");
   assert.equal(result.survey.fallbackReason, "range-too-long");
   assert.deepEqual(result.candidates.map((candidate) => [candidate.requestedAtMs, candidate.exactFrame]), [[5000, true]]);
+});
+
+test("a range too long to decode is sampled evenly, and only confirmed changes get a time", async (t) => {
+  const { app, directory } = await fixture(t);
+  const video = path.join(directory, "long.mp4");
+  // The whole picture flips eight times in the first four seconds; later only a box changes, every four.
+  await runChecked("ffmpeg", ["-v", "error", "-f", "lavfi", "-i",
+    "color=c=0x303030:s=128x72:r=30:d=24,drawbox=c=0xE0E0E0:t=fill:enable='lt(t,4)*lt(mod(t,1),0.5)'," +
+      "drawbox=x=40:y=20:w=40:h=30:c=0x2040E0:t=fill:enable='gte(t,4)*lt(mod(t,8),4)'",
+    "-c:v", "libx264", "-g", "15", "-sc_threshold", "0", "-bf", "0", "-y", video], { timeoutMs: 30_000 });
+  const inspection = await app.evidence.inspectVideo({ source: video });
+  const source = (await app.evidence.resolver.resolve(video)).source;
+  t.mock.method(Ffmpeg.prototype, "rgbChanges", async () => {
+    throw new UrmaError("MEDIA_ACQUISITION_TIMEOUT", "ffmpeg exceeded its timeout");
+  });
+  const result = await app.evidence.discovery.get(source, inspection.investigationRef, { kind: "discover", budget: 6 });
+  assert.equal(result.survey.fallbackReason, "range-too-long");
+  const times = result.candidates.map((candidate) => candidate.requestedAtMs);
+  for (const time of [8_000, 12_000, 16_000, 20_000]) assert(times.includes(time), `${time} is shown: ${times}`);
+  assert.deepEqual(result.changeTimesMs, times, "a sample time is not reported as the time of a change");
+  assert(result.candidateCount > times.length, "the other changes are still counted");
+});
+
+test("a pass that cannot finish in time is not started", async (t) => {
+  const { app, inspection, video } = await fixture(t);
+  const source = (await app.evidence.resolver.resolve(video)).source;
+  const inspect = Ffprobe.prototype.inspect;
+  t.mock.method(Ffprobe.prototype, "inspect", async function (this: Ffprobe, ...args: Parameters<Ffprobe["inspect"]>) {
+    const probe = await inspect.apply(this, args);
+    return { ...probe, streams: (probe.streams as Record<string, unknown>[]).map((stream) => ({ ...stream, r_frame_rate: "9000000000/1" })) };
+  });
+  const passes = t.mock.method(Ffmpeg.prototype, "rgbChanges");
+  const result = await app.evidence.discovery.get(source, inspection.investigationRef, { kind: "discover", budget: 2 });
+  assert.equal(passes.mock.callCount(), 1, "only a short piece was timed");
+  assert.equal(result.survey.fallbackReason, "range-too-long");
+});
+
+test("clips joined with different colour settings are scanned as one video", async (t) => {
+  const { app, directory } = await fixture(t);
+  const clip = async (name: string, color: string, matrix: string) => {
+    await runChecked("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", `color=c=${color}:s=128x72:r=30:d=2`,
+      "-vf", `setparams=colorspace=${matrix}:range=tv`, "-c:v", "libx264", "-g", "15", "-pix_fmt", "yuv420p", "-y", path.join(directory, name)], { timeoutMs: 30_000 });
+    return `file '${name}'`;
+  };
+  const list = path.join(directory, "list.txt"), video = path.join(directory, "joined.mp4");
+  await writeFile(list, [await clip("a.mp4", "gray", "bt709"), await clip("b.mp4", "blue", "smpte170m"), await clip("c.mp4", "green", "bt709")].join("\n"));
+  await runChecked("ffmpeg", ["-v", "error", "-f", "concat", "-i", list, "-c", "copy", "-y", video], { timeoutMs: 30_000 });
+  const inspection = await app.evidence.inspectVideo({ source: video });
+  const source = (await app.evidence.resolver.resolve(video)).source;
+  for (const keyframeAssist of [false, true]) {
+    const result = await app.evidence.discovery.get(source, inspection.investigationRef, { kind: "discover", budget: 4, keyframeAssist });
+    assert.deepEqual(result.changeTimesMs, [2_000, 4_000], `keyframeAssist ${keyframeAssist}`);
+  }
 });
 
 test("near the analysis deadline, refinement stops and changes keep their observed intervals", async (t) => {

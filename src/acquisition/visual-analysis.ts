@@ -46,11 +46,11 @@ export class VisualAnalyzer {
   readonly #identityCache = new Map<ArtifactId, FullResolutionIdentity>();
   constructor(readonly config: UrmaConfig, readonly blobs: BlobStore) {}
 
-  async withBudget<T>(signal: AbortSignal | undefined, worker: (budget: AnalysisBudget) => Promise<T>): Promise<T> {
+  async withBudget<T>(signal: AbortSignal | undefined, worker: (budget: AnalysisBudget) => Promise<T>, limitMs = 15_000): Promise<T> {
     if (signal?.aborted) throw new UrmaError("CANCELLED", "Visual analysis was cancelled before decoding");
     if (this.#active >= 2) throw new UrmaError("OUTPUT_LIMIT_EXCEEDED", "Visual analysis is limited to two simultaneous jobs; retry after an active job finishes", { retryable: true });
     this.#active++;
-    const timeoutMs = Math.min(15_000, this.config.limits.mediaTimeoutMs);
+    const timeoutMs = Math.min(limitMs, this.config.limits.mediaTimeoutMs);
     const deadline = performance.now() + timeoutMs;
     const timeout = AbortSignal.timeout(timeoutMs);
     const combined = signal ? AbortSignal.any([signal, timeout]) : timeout;
@@ -58,7 +58,7 @@ export class VisualAnalyzer {
       if (signal?.aborted) throw new UrmaError("CANCELLED", "Visual analysis was cancelled");
       const remaining = Math.ceil(deadline - performance.now());
       if (remaining < 1 || timeout.aborted) throw new UrmaError("MEDIA_ACQUISITION_TIMEOUT", `Visual analysis exceeded its ${timeoutMs} ms deadline`);
-      return Math.min(15_000, remaining);
+      return Math.min(timeoutMs, remaining);
     };
     try {
       const value = await worker({ signal: combined, remainingMs });

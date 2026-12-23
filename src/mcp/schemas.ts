@@ -113,7 +113,7 @@ const deduplication = z.object({
 const presentationMs = z.number().nonnegative().max(Number.MAX_SAFE_INTEGER);
 const box = z.object({ x: z.number().min(0).max(100), y: z.number().min(0).max(100), w: z.number().min(0).max(100), h: z.number().min(0).max(100) });
 const discovery = z.object({
-  policy: z.literal("visual-transition-v4"),
+  policy: z.literal("visual-transition-v5"),
   semanticInterpretation: z.literal(false), continuousObservation: z.literal(false),
   coordinateSpace: z.literal("individual-displayed-source"),
   interval, analysis: analysisDimensions,
