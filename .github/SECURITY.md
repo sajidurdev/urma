@@ -30,9 +30,10 @@ or backports to older versions.
 ### Local files and storage
 
 Local input is off until the user allows it, or `URMA_LOCAL_ROOTS` is configured.
-Urma asks in a window it opens itself, naming the video and its resolved folder. The
-user can allow that folder or all videos. If no window can be shown, Urma asks through
-the client's own form (MCP elicitation) and trusts the client to put it to the user.
+Urma asks through the client's own form (MCP elicitation), naming the video and its
+resolved folder, and trusts the client to put it to the user. The user can allow that
+folder or all videos. If the client has no forms, or refuses faster than a person could,
+Urma asks in a window it opens itself.
 Nothing an agent passes to a tool counts as permission.
 
 Permission applies to every client that uses the same data directory, including clients

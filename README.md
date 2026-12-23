@@ -120,15 +120,15 @@ Set environment variables in your client's Urma `env` entry, then restart the cl
 ### Local videos
 
 There is nothing to set up. The first time an agent opens a video on your computer,
-Urma asks you in its own window:
+your AI app shows a question from Urma:
 
 - **Only this folder** allows that folder and the folders inside it. Urma asks again
   before opening a video somewhere else.
 - **All my videos** allows every video on the computer.
 - **Don't allow** opens nothing. Urma will not ask again until you restart the app.
 
-Urma remembers what you allow, for every app that uses it. If it cannot show a window,
-it asks inside your AI app when the app supports that. To take permission back, delete
+Urma remembers what you allow, for every app that uses it. If your app cannot show the
+question, Urma opens a small window with the same choices. To take permission back, delete
 `local-access.json` from [Urma's folder](#storage-and-optional-settings) and restart
 your apps. Network paths stay blocked.
 

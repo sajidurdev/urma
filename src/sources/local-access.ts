@@ -11,10 +11,13 @@ export type LocalAccessAnswer = "folder" | "all" | "no";
 /** "unavailable": this computer cannot show the window, or it closed without an answer. */
 export type AskLocalAccess = (video: string) => Promise<LocalAccessAnswer | "unavailable">;
 type Allowed = Readonly<{ all: boolean; folders: readonly string[] }>;
+type InAppQuestion = Readonly<{ video: string; askedAt: number; closed: Promise<true>; close: () => void }>;
 
 /** Shorter than the 60 seconds some clients allow a tool, so the agent hears back in time. */
 const REPLY_WITHIN_MS = 40_000;
 const WINDOW_OPEN_MS = 10 * 60_000;
+/** Nobody reads and refuses a question this fast: the app answered without showing it. */
+const FASTEST_PERSON_MS = 1_000;
 
 export const LOCAL_ACCESS_TEXT = {
   question: "Allow AI apps to open videos on this computer?",
@@ -166,16 +169,6 @@ export async function askOnScreen(video: string): Promise<LocalAccessAnswer | "u
   return "unavailable";
 }
 
-/** Urma has no window here. The server may still ask through the client. */
-export class LocalAccessUnanswered extends UrmaError {
-  constructor(readonly video: string) {
-    super(
-      "LOCAL_SOURCE_DISABLED",
-      "Urma could not ask the user for permission, so this video stays closed. The user can set URMA_LOCAL_ROOTS to the folder they want to allow and restart this app",
-    );
-  }
-}
-
 /**
  * Which videos on this computer Urma may open when URMA_LOCAL_ROOTS is not set.
  * Only the user answers; nothing an agent sends counts as permission. What they allow
@@ -184,7 +177,9 @@ export class LocalAccessUnanswered extends UrmaError {
  */
 export class LocalVideoAccess {
   readonly #file: string;
-  readonly #inApp = new Map<string, string>();
+  readonly #inApp = new Map<string, InAppQuestion>();
+  #openInApp: InAppQuestion | null = null;
+  #appAnswersAlone = false;
   #allowed: Allowed = { all: false, folders: [] };
   #refused = false;
   #window: Promise<LocalAccessAnswer | "unavailable"> | null = null;
@@ -207,7 +202,7 @@ export class LocalVideoAccess {
     for (;;) {
       const allowed = await this.#read();
       if (allowed.all) return { localRoots, allowUnc, anyFolder: true };
-      const folder = allowed.folders.find((candidate) => within(candidate, video));
+      const folder = folderFor(allowed, video);
       if (folder !== undefined) return { localRoots: [folder], allowUnc };
       if (this.#refused) {
         throw new UrmaError(
@@ -217,11 +212,7 @@ export class LocalVideoAccess {
       }
       // One window at a time; a request for another folder waits its turn.
       this.#window ??= this.#askOnScreen(video);
-      let timer: NodeJS.Timeout | undefined;
-      const answer = await Promise.race([
-        this.#window,
-        new Promise<null>((resolve) => timer = setTimeout(resolve, Math.max(0, deadline - Date.now()), null)),
-      ]).finally(() => clearTimeout(timer));
+      const answer = await withinMs(this.#window, deadline - Date.now());
       if (answer === null) {
         throw new UrmaError(
           "LOCAL_SOURCE_DISABLED",
@@ -229,21 +220,66 @@ export class LocalVideoAccess {
           { retryable: true },
         );
       }
-      if (answer === "unavailable") throw new LocalAccessUnanswered(video);
+      if (answer === "unavailable") {
+        throw new UrmaError(
+          "LOCAL_SOURCE_DISABLED",
+          "Urma could not ask the user for permission, so this video stays closed. The user can set URMA_LOCAL_ROOTS to the folder they want to allow and restart this app",
+        );
+      }
     }
   }
 
-  /** Remember which video a question sent through the client is about; the reply names only the id. */
-  offerInApp(video: string): string {
+  /**
+   * The question to ask inside the user's app before opening this video, or null when
+   * there is nothing to ask there. The reply names only the id.
+   */
+  async questionForApp(input: string): Promise<Readonly<{ id: string; message: string }> | null> {
+    if (this.config.localRoots.length > 0) return null;
+    const video = await this.#existing(input).catch(() => null);
+    if (video === null) return null;
+    for (;;) {
+      const allowed = await this.#read();
+      if (allowed.all || folderFor(allowed, video) !== undefined) return null;
+      if (this.#refused || this.#appAnswersAlone || this.#window) return null;
+      // One question at a time; its answer may cover this video too.
+      if (!this.#openInApp || await withinMs(this.#openInApp.closed, this.replyWithinMs) === null) break;
+    }
     const id = `local-access-${randomUUID()}`;
-    this.#inApp.set(id, video);
-    return id;
+    let close: () => void = () => undefined;
+    const closed = new Promise<true>((resolve) => close = () => resolve(true));
+    this.#openInApp = { video, askedAt: Date.now(), closed, close };
+    this.#inApp.set(id, this.#openInApp);
+    return { id, message: localAccessMessage(video) };
   }
 
-  async answerInApp(id: string, answer: LocalAccessAnswer | null): Promise<void> {
-    const video = this.#inApp.get(id);
+  /** The app gave up on the call, for example at its time limit, so nobody can answer any more. */
+  abandonInApp(id: string): void {
+    const question = this.#inApp.get(id);
     this.#inApp.delete(id);
-    if (video !== undefined && answer !== null) await this.#record(video, answer);
+    if (this.#openInApp === question) this.#openInApp = null;
+    question?.close();
+  }
+
+  /** Without a choice, "declined" and "dismissed" say how the question was closed. */
+  async answerFromApp(id: string, answer: LocalAccessAnswer | "declined" | "dismissed"): Promise<void> {
+    const question = this.#inApp.get(id);
+    if (!question) return;
+    const seen = Date.now() - question.askedAt >= FASTEST_PERSON_MS;
+    try {
+      if (answer === "folder" || answer === "all" || answer === "no") await this.#record(question.video, answer);
+      // Some apps refuse for the user when set to never ask; Urma's own window asks instead.
+      else if (!seen) this.#appAnswersAlone = true;
+      else if (answer === "declined") await this.#record(question.video, "no");
+      else {
+        throw new UrmaError(
+          "LOCAL_SOURCE_DISABLED",
+          "The user closed Urma's question without choosing. Ask them whether Urma may open this video, and try again only if they agree",
+          { retryable: true },
+        );
+      }
+    } finally {
+      this.abandonInApp(id);
+    }
   }
 
   /** Do not interrupt anyone about a path that cannot be opened anyway. */
@@ -306,6 +342,18 @@ export class LocalVideoAccess {
       await rm(temporary, { force: true }).catch(() => undefined);
     }
   }
+}
+
+function folderFor(allowed: Allowed, video: string): string | undefined {
+  return allowed.folders.find((folder) => within(folder, video));
+}
+
+async function withinMs<T>(work: Promise<T>, milliseconds: number): Promise<T | null> {
+  let timer: NodeJS.Timeout | undefined;
+  return await Promise.race([
+    work,
+    new Promise<null>((resolve) => timer = setTimeout(resolve, Math.max(0, milliseconds), null)),
+  ]).finally(() => clearTimeout(timer));
 }
 
 /** Anything unreadable or unexpected allows nothing. */

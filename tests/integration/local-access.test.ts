@@ -150,7 +150,8 @@ test("the agent hears back while the window is open, and one window is shown at 
     return new Promise((resolve) => answer = resolve);
   }, 20);
   const waiting = fails("LOCAL_SOURCE_DISABLED", /waiting for the user/u, true);
-  await Promise.all([context.clip, context.clip, context.other].map((video) => assert.rejects(access.rules(video), waiting)));
+  await assert.rejects(access.rules(context.clip), waiting);
+  await Promise.all([context.clip, context.other].map((video) => assert.rejects(access.rules(video), waiting)));
   assert.deepEqual(asked, [context.clip]);
   // An answer that comes after the agent was told to wait still counts.
   answer("folder");
@@ -160,10 +161,11 @@ test("the agent hears back while the window is open, and one window is shown at 
 });
 
 for (const [name, versionNegotiation] of [["older", undefined], ["current", { mode: { pin: "2026-07-28" } }]] as const) {
-  test(`without a window the question goes through the app (${name} protocol)`, async (t) => {
+  test(`the question is asked inside the app, and the window only steps in when that fails (${name} protocol)`, async (t) => {
     const context = await setup(t);
-    const connect = async (reply: ((message: string) => unknown) | null) => {
-      const { app } = await context.start("unavailable");
+    /** `thinkMs` separates a person from an app that answers without showing the question. */
+    const connect = async (window: Answer, reply: unknown, thinkMs = 0) => {
+      const { app, asked } = await context.start(window);
       const server = buildMcpServer(app.evidence, app.store, app.blobs, app.config);
       const client = new Client({ name: "local-access", version: "1" }, {
         capabilities: reply ? { elicitation: { form: {} } } : {},
@@ -171,9 +173,10 @@ for (const [name, versionNegotiation] of [["older", undefined], ["current", { mo
       });
       const questions: string[] = [];
       if (reply) {
-        client.setRequestHandler("elicitation/create", (request) => {
+        client.setRequestHandler("elicitation/create", async (request) => {
           questions.push(request.params.message);
-          return reply(request.params.message) as { action: "cancel" };
+          await new Promise((resolve) => setTimeout(resolve, thinkMs));
+          return reply as { action: "cancel" };
         });
       }
       const [near, far] = InMemoryTransport.createLinkedPair();
@@ -186,6 +189,7 @@ for (const [name, versionNegotiation] of [["older", undefined], ["current", { mo
       t.after(() => client.close());
       return {
         questions,
+        windows: asked,
         async inspect(source: string) {
           const result = await client.callTool({ name: "inspect_video", arguments: { source } });
           const [block] = result.content as Array<{ text: string }>;
@@ -193,37 +197,74 @@ for (const [name, versionNegotiation] of [["older", undefined], ["current", { mo
         },
       };
     };
-    const choose = (access: string) => () => ({ action: "accept", content: { access } });
+    const choose = (access: string) => ({ action: "accept", content: { access } });
+    const PERSON_MS = 1_100;
 
-    const silent = await (await connect(null)).inspect(context.clip);
-    assert.equal(silent.failed, true);
-    assert.match(silent.text, /could not ask/u);
-
-    // Dismissing is not a decision, so the next try asks again; declining is one.
-    const dismissing = await connect(() => ({ action: "cancel" }));
-    assert.match((await dismissing.inspect(context.clip)).text, /could not ask/u);
-    await dismissing.inspect(context.clip);
-    assert.equal(dismissing.questions.length, 2);
-    const declining = await connect(() => ({ action: "decline" }));
-    assert.match((await declining.inspect(context.clip)).text, /user chose not/u);
-    await declining.inspect(context.clip);
-    assert.equal(declining.questions.length, 1);
-    assert.match((await (await connect(choose("yes please"))).inspect(context.clip)).text, /could not ask/u);
+    const [cannotAsk, automatic, dismissing, declining, choosingNo] = await Promise.all([
+      connect("no", null),
+      connect("no", { action: "decline" }),
+      connect("all", { action: "cancel" }, PERSON_MS),
+      connect("all", { action: "decline" }, PERSON_MS),
+      connect("all", choose(LOCAL_ACCESS_TEXT.no)),
+    ]);
+    await Promise.all([
+      (async () => {
+        assert.match((await cannotAsk.inspect(context.clip)).text, /user chose not/u);
+        assert.deepEqual(cannotAsk.windows, [context.clip]);
+      })(),
+      (async () => {
+        // An instant refusal is the app's own, so a person still gets to answer.
+        assert.match((await automatic.inspect(context.clip)).text, /user chose not/u);
+        await automatic.inspect(context.other);
+        assert.equal(automatic.questions.length, 1);
+        assert.deepEqual(automatic.windows, [context.clip]);
+      })(),
+      (async () => {
+        assert.match((await dismissing.inspect(context.clip)).text, /without choosing/u);
+        await dismissing.inspect(context.clip);
+        assert.equal(dismissing.questions.length, 2);
+      })(),
+      ...[declining, choosingNo].map(async (person) => {
+        assert.match((await person.inspect(context.clip)).text, /user chose not/u);
+        assert.match((await person.inspect(context.other)).text, /user chose not/u);
+        assert.equal(person.questions.length, 1);
+      }),
+    ]);
+    // Nobody who was asked inside the app also got a window, and nothing was allowed.
+    assert.deepEqual([dismissing, declining, choosingNo].flatMap((person) => person.windows), []);
     await assert.rejects(context.saved());
 
-    const allowing = await connect(choose(LOCAL_ACCESS_TEXT.folder));
-    assert.equal((await allowing.inspect(context.clip)).failed, false);
-    assert.equal((await allowing.inspect(context.nested)).failed, false);
+    // Several videos at once from one folder need one answer.
+    const allowing = await connect("no", choose(LOCAL_ACCESS_TEXT.folder), 100);
+    const results = await Promise.all([context.clip, context.nested].map((video) => allowing.inspect(video)));
+    assert.deepEqual(results.map((result) => result.failed), [false, false]);
     assert.equal(allowing.questions.length, 1);
     assert.ok(allowing.questions[0]!.includes(path.dirname(context.clip)));
+    assert.deepEqual(allowing.windows, []);
     assert.deepEqual(await context.saved(), { version: 1, folders: [path.dirname(context.clip)] });
+    // Links and mistakes are never a reason to ask.
+    assert.equal((await allowing.inspect(path.join(context.directory, "missing.mp4"))).failed, true);
+    assert.equal((await allowing.inspect("http://127.0.0.1/video.mp4")).failed, true);
+    assert.equal(allowing.questions.length, 1);
   });
 }
+
+test("a question the app gave up on does not hold up the next one", async (t) => {
+  const context = await setup(t);
+  const { app, inspect } = await context.start("unavailable");
+  const access = app.evidence.resolver.localAccess!;
+  const first = await access.questionForApp(context.clip);
+  const next = access.questionForApp(context.clip);
+  access.abandonInApp(first!.id);
+  assert.notEqual((await next)!.id, first!.id);
+  await access.answerFromApp(first!.id, "all");
+  await assert.rejects(inspect(context.clip), unanswered);
+});
 
 test("a reply to a question Urma never asked grants nothing", async (t) => {
   const context = await setup(t);
   const { app, inspect } = await context.start("unavailable");
-  await app.evidence.resolver.localAccess!.answerInApp("local-access-made-up", "all");
+  await app.evidence.resolver.localAccess!.answerFromApp("local-access-made-up", "all");
   await assert.rejects(inspect(context.clip), unanswered);
 });
 
