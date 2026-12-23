@@ -7,6 +7,7 @@ import test, { type TestContext } from "node:test";
 import { openUrma } from "../../src/app.js";
 import { transcriptTrackId } from "../../src/acquisition/transcript.js";
 import { loadConfig } from "../../src/config.js";
+import { UrmaError } from "../../src/core/errors.js";
 import {
   createInvestigationRef,
   remoteSourceRef,
@@ -350,6 +351,52 @@ test("batch global unique-hit cap reports exact omissions after deduplication", 
   assert.equal(result.candidateCountComplete, true);
   assert.equal(result.omittedHits, 20);
   assert.equal(result.partial, true);
+});
+
+test("a batch is partial only when a match past one query's limit is missing from the result", async (t) => {
+  const context = await fixture(t, {
+    tracks: [
+      {
+        language: "en",
+        kind: "manual",
+        displayName: "English",
+        providerTrackId: "manual-en",
+        texts: ["shared one", "shared two", "shared three"],
+      },
+    ],
+  });
+  const search = async (queries: string[]) => {
+    const result = await context.app.evidence.searchTranscript({
+      investigationRef: context.investigationRef,
+      queries,
+      limit: 2,
+    });
+    if (!("queries" in result)) throw new Error("expected batch search output");
+    return result;
+  };
+  const covered = await search(["shared", "three"]);
+  assert.equal(covered.candidateHitCount, 3);
+  assert.equal(covered.candidateCountComplete, true);
+  assert.equal(covered.omittedHits, 0);
+  assert.equal(covered.partial, false);
+  assert.deepEqual(covered.hits.at(-1)?.matchedQueries, ["shared", "three"]);
+
+  const missing = await search(["shared", "one"]);
+  assert.equal(missing.hits.length, 2);
+  assert.equal(missing.candidateCountComplete, false);
+  assert.equal(missing.omittedHits, null);
+  assert.equal(missing.partial, true);
+});
+
+test("a range past the end of the video says so", async (t) => {
+  const context = await fixture(t, {
+    tracks: [{ language: "en", kind: "manual", displayName: "English", providerTrackId: "manual-en", texts: ["one"] }],
+  });
+  const range = { investigationRef: context.investigationRef, startMs: 0, endMs: 900_000_000 };
+  const explained = (error: unknown) =>
+    error instanceof UrmaError && error.code === "INVALID_SOURCE" && /exceeds source durationMs/u.test(error.message);
+  await assert.rejects(context.app.evidence.readTranscript(range), explained);
+  await assert.rejects(context.app.evidence.getOverview(range), explained);
 });
 
 test("batch text ceiling reports exact omitted candidates and never partial false", async (t) => {

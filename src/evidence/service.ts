@@ -575,6 +575,15 @@ function searchSegments(
   const loose = scanSegments(segments, query, mode, candidateLimit, folding.loose());
   return { ...loose, close: loose.matches.length > 0 };
 }
+/** A range the caller got wrong needs the reason, not an internal error. */
+function assertRequestedRange(startMs: number, endMs: number, durationMs: number): void {
+  try {
+    assertInterval(startMs, endMs, durationMs);
+  } catch (error) {
+    if (error instanceof RangeError) throw new UrmaError("INVALID_SOURCE", error.message, { cause: error });
+    throw error;
+  }
+}
 function hitForSegment(
   all: readonly StoredSegment[],
   match: StoredSegment,
@@ -1055,11 +1064,12 @@ export class EvidenceService {
       let order = 0;
       let candidateCountComplete = true;
       let close = false;
+      const overLimit: Array<{ segment: SegmentMatch; queryIndex: number }> = [];
       for (const [queryIndex, query] of requested.queries.entries()) {
         const search = searchSegments(all, query, mode, candidateLimit, folding);
         close ||= search.close;
-        candidateCountComplete &&= search.complete &&
-          search.matches.length <= limit;
+        candidateCountComplete &&= search.complete;
+        overLimit.push(...search.matches.slice(limit).map((segment) => ({ segment, queryIndex })));
         const seen = new Set<number>();
         for (const segment of search.matches.slice(0, limit)) {
           if (seen.has(segment.id)) continue;
@@ -1067,6 +1077,15 @@ export class EvidenceService {
           matches.push({ segment, queryIndex, order });
           order += 1;
         }
+      }
+      // A match past one query's limit is not missing when another query already brought in the same cue.
+      const spanKey = (segment: SegmentMatch) => `${segment.id}:${segment.endMs}`;
+      const included = new Set(matches.map(({ segment }) => spanKey(segment)));
+      for (const { segment, queryIndex } of overLimit) {
+        if (included.has(spanKey(segment))) {
+          matches.push({ segment, queryIndex, order });
+          order += 1;
+        } else candidateCountComplete = false;
       }
       const merged = batchHits(matches, requested.queries);
       const hits = merged.hits;
@@ -1166,7 +1185,7 @@ export class EvidenceService {
       this.store,
       input.investigationRef,
     );
-    assertInterval(input.startMs, input.endMs, source.durationMs);
+    assertRequestedRange(input.startMs, input.endMs, source.durationMs);
     const selected = selectTrack(source, input.trackRef);
     const call = startAcquisition(this.store, {
       sourceRef: source.sourceRef,
@@ -1311,7 +1330,7 @@ export class EvidenceService {
     );
     const startMs = input.startMs ?? 0;
     const endMs = input.endMs ?? source.durationMs;
-    assertInterval(startMs, endMs, source.durationMs);
+    assertRequestedRange(startMs, endMs, source.durationMs);
     const call = startAcquisition(this.store, {
       sourceRef: source.sourceRef,
       sourceRevision: source.revision,
@@ -2053,7 +2072,7 @@ export class EvidenceService {
     const startMs = request.startMs ?? 0;
     const endMs = request.endMs ?? source.durationMs;
     try {
-      assertInterval(startMs, endMs, source.durationMs);
+      assertRequestedRange(startMs, endMs, source.durationMs);
     } catch (cause) {
       throw new UrmaError("INVALID_SOURCE", `Refinement range [${startMs},${endMs}) must be non-empty and within source duration ${source.durationMs} ms`, { cause });
     }
@@ -2208,7 +2227,7 @@ export class EvidenceService {
             );
           }
         } else {
-          assertInterval(
+          assertRequestedRange(
             input.request.startMs,
             input.request.endMs,
             source.durationMs,
