@@ -16,6 +16,7 @@ import { DiscoveryAcquirer, DISCOVERY_VERSION, type DiscoveryRequest, type Disco
 import { VisualAnalyzer, FRAME_DEDUPLICATION_VERSION } from "../acquisition/visual-analysis.js";
 import { frameEvidenceRepresentation } from "../acquisition/media.js";
 import { OverviewAcquirer } from "../acquisition/overview.js";
+import type { LocalVideoAccess } from "../sources/local-access.js";
 import { startAcquisition } from "../acquisition/records.js";
 import { Singleflight } from "../acquisition/singleflight.js";
 import { selectTrack, TranscriptAcquirer } from "../acquisition/transcript.js";
@@ -748,8 +749,9 @@ export class EvidenceService {
     readonly store: UrmaStore,
     readonly blobs: BlobStore,
     remoteContext: RemoteOperationContext | null = null,
+    localAccess: LocalVideoAccess | null = null,
   ) {
-    this.resolver = new SourceResolver(config, store, remoteContext, null, blobs);
+    this.resolver = new SourceResolver(config, store, remoteContext, null, blobs, localAccess);
     this.transcripts = new TranscriptAcquirer(config, store, blobs, remoteContext);
     this.overviews = new OverviewAcquirer(config, store, blobs, remoteContext);
     this.frames = new FrameAcquirer(config, store, blobs, undefined, remoteContext);

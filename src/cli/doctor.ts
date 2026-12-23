@@ -3,6 +3,7 @@ import { access, readFile, realpath, stat } from "node:fs/promises";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { UrmaConfig } from "../config.js";
+import { isLocalAccessSaved } from "../sources/local-access.js";
 import { Ffmpeg } from "../subprocess/ffmpeg.js";
 import { Ffprobe } from "../subprocess/ffprobe.js";
 import { redactText } from "../subprocess/redaction.js";
@@ -376,7 +377,9 @@ async function localRootsCheck(config: UrmaConfig): Promise<DoctorCheck> {
   if (config.localRoots.length === 0) {
     return success(
       "Local roots",
-      "disabled (URMA_LOCAL_ROOTS is unset or empty)",
+      await isLocalAccessSaved(config.dataDir)
+        ? "every video on this computer (allowed by the user)"
+        : "not allowed yet; Urma asks on screen the first time",
     );
   }
   try {

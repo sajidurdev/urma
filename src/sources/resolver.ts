@@ -21,6 +21,7 @@ import {
   resolveLocalBundle,
   type PinnedLocalBundle,
 } from "./local.js";
+import type { LocalVideoAccess } from "./local-access.js";
 import type { BlobStore } from "../store/blob-store.js";
 import type { ResolvedSource } from "./types.js";
 import { parseYouTubeUrl } from "./youtube.js";
@@ -227,6 +228,7 @@ export class SourceResolver {
     readonly remoteContext: RemoteOperationContext | null = null,
     readonly remoteResolutionProvider: RemoteResolutionProvider | null = null,
     readonly blobs: BlobStore | null = null,
+    readonly localAccess: LocalVideoAccess | null = null,
   ) {}
 
   async resolve(
@@ -417,8 +419,9 @@ export class SourceResolver {
         { detail: { reason: "local-snapshot-unavailable" } },
       );
     }
+    await this.localAccess?.require(input);
     return await pinLocalBundle(
-      await resolveLocalBundle(input, this.config),
+      await resolveLocalBundle(input, { ...this.config, anyFolder: this.localAccess !== null }),
       blobs,
     );
   }

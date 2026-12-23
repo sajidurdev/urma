@@ -84,7 +84,7 @@ You need:
 3. Save the configuration and restart your client. Check that it lists
    `inspect_video`, `search_transcript`, `read_transcript`, `get_overview`, and `get_frames`.
 4. Give your agent a public video URL and a question, such as the [example](#example).
-   For a local file, [allow its folder](#local-videos) first.
+   For a local file, Urma [asks you once](#local-videos).
 
 `@latest` selects the newest published npm release. See
 [GitHub Releases](https://github.com/sajidurdev/urma/releases) and
@@ -119,8 +119,14 @@ Set environment variables in your client's Urma `env` entry, then restart the cl
 
 ### Local videos
 
-Local access is disabled by default. Add `URMA_LOCAL_ROOTS` with the absolute
-paths of allowed folders. Separate multiple paths with `;` on Windows or `:`
+The first time an agent opens a video on your computer, Urma shows a Yes/No window.
+**Yes** covers every video on the computer, in every app that uses Urma, and is
+remembered. **No** lasts until you restart the app. To take back a yes, delete
+`local-access.json` from [Urma's folder](#storage-and-optional-settings) and
+restart your apps. Network paths stay blocked.
+
+To limit Urma to certain folders instead, or on a computer without a screen, add
+`URMA_LOCAL_ROOTS` with their absolute paths. Urma then never asks. Separate multiple paths with `;` on Windows or `:`
 on macOS/Linux. Merge this macOS/Linux example into `env`, keeping `URMA_DATA_DIR`:
 
 ```json
@@ -133,7 +139,7 @@ On Windows, a single folder could be `"URMA_LOCAL_ROOTS": "C:\\Users\\you\\Video
 Urma checks resolved symlink and junction targets as well as the supplied path.
 
 For `demo.mp4`, Urma looks beside the video for `demo.vtt`, then `demo.srt`.
-These caption files must also be inside an allowed folder. Embedded SubRip,
+With `URMA_LOCAL_ROOTS`, they must also be inside an allowed folder. Embedded SubRip,
 WebVTT, and `mov_text` text subtitles are supported; bitmap subtitles are not.
 A caption file takes priority over embedded tracks unless the agent selects a track.
 
@@ -198,7 +204,7 @@ for caption, sampling, and analysis bounds.
   are best effort. yt-dlp support alone does not guarantee Urma compatibility.
   For Loom, the first exact frame can download a complete copy, subject to the
   [acquisition limits](#acquisition-limits).
-- **Local videos:** regular files within explicitly allowed folders, with
+- **Local videos:** regular files on this computer once you allow it, with
   matching caption files or supported embedded text subtitles.
 - **Unsupported sources:** live or upcoming streams, playlists of multiple
   videos, private or login-required videos, paid access, and DRM-protected media.

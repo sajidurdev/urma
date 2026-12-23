@@ -462,12 +462,13 @@ Embedded captions and visual analysis have 15-second deadlines or the smaller
 media timeout. Long inputs can still require substantial decoding or demuxing.
 
 Visual analysis runs at most two jobs at a time and accepts input frames up to
-8,388,608 pixels. An analysis error or cancellation before presentation records
+35,651,584 pixels (8192 × 4352). An analysis error or cancellation before presentation records
 no new observations. These limits do not cap total process memory.
 
 Tool execution failures return `isError: true` with a JSON text object containing
 `code`, `retryable`, and `detail`. Cadence pages can return mixed slot outcomes.
 Common codes include `LOCAL_SOURCE_DISABLED`, `LOCAL_PATH_OUTSIDE_ROOT`,
 `CAPTIONS_UNAVAILABLE`, `SOURCE_UNAVAILABLE`, and `OUTPUT_LIMIT_EXCEEDED`.
-Read the detail and retryability before retrying. For installation or connection
+`LOCAL_SOURCE_DISABLED` with `retryable: true` means Urma is waiting for the user to
+answer its on-screen question. Read the detail and retryability before retrying. For installation or connection
 problems, see [troubleshooting](../README.md#updates-and-troubleshooting).

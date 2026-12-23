@@ -221,11 +221,17 @@ export function localSnapshotRevision(bundle: PinnedLocalBundle): string {
   }))}`;
 }
 
+export type LocalPathRules =
+  & Pick<UrmaConfig, "localRoots" | "allowUnc">
+  /** The user allowed every video on this computer; configured folders still win. */
+  & Readonly<{ anyFolder?: boolean }>;
+
 export async function resolveLocalPath(
   input: string,
-  config: Pick<UrmaConfig, "localRoots" | "allowUnc">,
+  config: LocalPathRules,
 ): Promise<LocalIdentity> {
-  if (config.localRoots.length === 0) {
+  const anyFolder = config.anyFolder === true && config.localRoots.length === 0;
+  if (config.localRoots.length === 0 && !anyFolder) {
     throw new UrmaError(
       "LOCAL_SOURCE_DISABLED",
       "Local video sources are disabled; set URMA_LOCAL_ROOTS to one or more allowed directories and restart Urma",
@@ -274,7 +280,7 @@ export async function resolveLocalPath(
     ? canonical.toLowerCase()
     : canonical;
   if (
-    !roots.some((root) =>
+    !anyFolder && !roots.some((root) =>
       within(
         process.platform === "win32" ? root.toLowerCase() : root,
         comparable,
@@ -309,7 +315,7 @@ export async function resolveLocalPath(
 
 export async function resolveLocalBundle(
   input: string,
-  config: Pick<UrmaConfig, "localRoots" | "allowUnc">,
+  config: LocalPathRules,
 ): Promise<LocalBundleIdentity> {
   const video = await resolveLocalPath(input, config);
   const parsed = path.parse(video.canonicalPath);
