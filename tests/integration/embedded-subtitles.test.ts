@@ -40,7 +40,6 @@ for (const [codec, offset] of [["subrip", 0], ["webvtt", 7], ["mov_text", 7]] as
     assert.equal(captionTracks.length, 1); assert.equal(captionTracks[0]?.embedded?.codec, codec);
     assert.equal(captionTracks[0]?.kind, "unknown"); assert.equal(captionTracks[0]?.language, "eng");
     assert.equal(app.store.listTranscriptTracks(sourceRef, source.snapshotRevision).length, 0, "inspection does not extract subtitles");
-    if (codec === "mov_text") await writeFile(video, "original file replaced before subtitle acquisition");
     const search = await client.callTool({ name: "search_transcript", arguments: { investigationRef, query: "Embedded English", mode: "phrase" } });
     assert(!search.isError, JSON.stringify(search.content));
     const output = search.structuredContent as { track: { embedded: { streamIndex: number } }; hits: { startMs: number; endMs: number }[] };
@@ -50,7 +49,6 @@ for (const [codec, offset] of [["subrip", 0], ["webvtt", 7], ["mov_text", 7]] as
     assert(!read.isError, JSON.stringify(read.content));
     const artifact = app.store.listArtifacts(sourceRef, source.snapshotRevision).find((item) => item.kind === "caption")!;
     assert.equal(artifact.producer.timeline, "container-origin-relative");
-    assert(artifact.producer.inputArtifactId);
     await client.readResource({ uri: `urma://investigation/${investigationRef.split(":").at(-1)}/artifact/${artifact.sha256}` });
     await writeFile(video, "original file replaced after inspection");
     const second = await app.evidence.inspectVideo({ source: sourceRef });
@@ -94,7 +92,7 @@ test("refresh discovers embedded tracks without rewriting an older local snapsho
     const before = await upgraded.evidence.inspectVideo({ source: inspected.sourceRef });
     assert.equal(before.captionTracks.length, 0);
     const after = await upgraded.evidence.inspectVideo({ source: inspected.sourceRef, freshness: "refresh" });
-    assert.match(after.source.snapshotRevision, /^local:v3:/u);
+    assert.match(after.source.snapshotRevision, /^local:v4:/u);
     assert.equal(after.sourceRef, before.sourceRef);
     assert.equal(after.captionTracks.length, 1);
     assert.deepEqual(upgraded.store.getSnapshot(inspected.sourceRef, legacyRevision)?.descriptor.captionTracks, []);

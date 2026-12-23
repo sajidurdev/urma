@@ -20,9 +20,7 @@ export type BlobWrite = Readonly<{
   absolutePath: string;
 }>;
 
-/** Inspecting a local file again recreates its copy, so idle copies need not be kept. */
-const COPY_IDLE_MS = 7 * 24 * 60 * 60_000;
-/** Another Urma process may still be decoding a copy used this recently. */
+/** An earlier version of Urma may still be running and decoding a copy used this recently. */
 const COPY_BUSY_MS = 60 * 60_000;
 /** A temporary file this old was left by an interrupted copy. */
 const TEMP_STALE_MS = 24 * 60 * 60_000;
@@ -36,9 +34,8 @@ async function fingerprint(file: string): Promise<string | null> {
 export class BlobStore {
   readonly #root: string;
   readonly #temp: string;
-  /** Blobs whose hash was already checked, and files already copied, in this process. */
+  /** Blobs whose hash was already checked in this process. */
   readonly #verified = new Map<string, string>();
-  readonly #copied = new Map<string, Readonly<{ source: string; blob: BlobWrite }>>();
 
   constructor(root: string) {
     this.#root = path.resolve(root);
@@ -76,21 +73,12 @@ export class BlobStore {
     }
   }
 
-  /**
-   * Copies a file in under the hash of the bytes copied. An unchanged file that was copied
-   * before is not read again, which matters for videos of several gigabytes.
-   */
+  /** Copies a file in under the hash of the bytes copied. */
   async putFile(
     sourcePath: string,
     validate: (temporaryPath: string) => Promise<void> | void = () => {},
   ): Promise<BlobWrite> {
     await this.initialize();
-    const source = await fingerprint(sourcePath);
-    const known = this.#copied.get(sourcePath);
-    if (known && known.source === source && await this.#unchanged(known.blob.absolutePath)) {
-      await validate(known.blob.absolutePath);
-      return known.blob;
-    }
     const temporary = path.join(this.#temp, `${randomUUID()}.tmp`);
     try {
       const hash = createHash("sha256");
@@ -110,7 +98,6 @@ export class BlobStore {
       const blob = await this.#promote(temporary, hash.digest("hex"), byteSize);
       const written = await fingerprint(blob.absolutePath);
       if (written !== null) this.#verified.set(blob.absolutePath, written);
-      if (source !== null) this.#copied.set(sourcePath, { source, blob });
       return blob;
     } catch (error) {
       await rm(temporary, { force: true }).catch(() => undefined);
@@ -126,15 +113,6 @@ export class BlobStore {
   async #unchanged(file: string): Promise<boolean> {
     const known = this.#verified.get(file);
     return known !== undefined && known === await fingerprint(file);
-  }
-
-  /** Records a use of a blob for pruneCopies, without forgetting that it was verified. */
-  async touch(file: string): Promise<void> {
-    const trusted = await this.#unchanged(file);
-    const now = new Date();
-    await utimes(file, now, now).catch(() => undefined);
-    const after = trusted ? await fingerprint(file) : null;
-    if (after !== null) this.#verified.set(file, after);
   }
 
   async #hashFile(file: string): Promise<string> {
@@ -262,35 +240,16 @@ export class BlobStore {
     return bytes;
   }
 
-  /**
-   * Removes whole-file copies that have been idle too long, then the longest
-   * idle ones until the rest fit in `maxBytes`. A file's mtime is its last use.
-   */
-  async pruneCopies(
-    relativePaths: readonly string[],
-    maxBytes: number,
-    keep?: string,
-    now = Date.now(),
-  ): Promise<void> {
-    const copies: Array<{ file: string; size: number; usedMs: number; kept: boolean }> = [];
+  /** Removes whole-file video copies left by earlier versions, and abandoned temporary files. */
+  async removeCopies(relativePaths: readonly string[], now = Date.now()): Promise<void> {
     for (const relative of relativePaths) {
       const file = path.resolve(this.#root, relative);
       // The path comes from the database; never follow one out of the store.
       if (!file.startsWith(this.#root + path.sep)) continue;
       const info = await stat(file).catch(() => null);
-      if (info?.isFile()) {
-        copies.push({ file, size: info.size, usedMs: info.mtimeMs, kept: relative === keep });
+      if (info?.isFile() && now - info.mtimeMs >= COPY_BUSY_MS) {
+        await rm(file, { force: true }).catch(() => undefined);
       }
-    }
-    copies.sort((left, right) => left.usedMs - right.usedMs);
-    let total = copies.reduce((sum, copy) => sum + copy.size, 0);
-    for (const copy of copies) {
-      const idleMs = now - copy.usedMs;
-      if (copy.kept || idleMs < COPY_BUSY_MS) continue;
-      if (idleMs < COPY_IDLE_MS && total <= maxBytes) continue;
-      await rm(copy.file, { force: true }).then(() => {
-        total -= copy.size;
-      }, () => undefined);
     }
     for (const name of await readdir(this.#temp).catch(() => [])) {
       const file = path.join(this.#temp, name);

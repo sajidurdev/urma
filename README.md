@@ -262,15 +262,14 @@ Override these settings with positive integers. Byte settings use bytes;
 | `URMA_MAX_TARGETED_MEDIA_BYTES` | 67,108,864 (64 MiB) |
 | `URMA_MAX_NAVIGATION_COPY_BYTES` | 268,435,456 (256 MiB); also bounds timeline validation |
 | `URMA_MAX_REUSABLE_EVIDENCE_MEDIA_BYTES` | 536,870,912 (512 MiB) |
-| `URMA_MAX_LOCAL_COPY_BYTES` | 10,737,418,240 (10 GiB); copies of local videos |
 | `URMA_MAX_REMOTE_ACQUISITION_WALL_MS` | 180,000 (3 minutes) |
 | `URMA_MAX_FRAME_SCHEDULE_PAGE_TARGETS` | 12; cannot exceed 12 |
 | `URMA_MAX_FRAME_SCHEDULE_TARGETS` | 120 |
 
-Urma works from a private copy of each local video, so results stay tied to the
-exact file you inspected. A copy unused for seven days is removed, and so are the
-longest unused ones beyond the limit above. Inspect the file again to restore one.
-Your original file is never changed or removed.
+Urma reads local videos where they are and does not copy them. If a video is
+changed, moved, or deleted after it is opened, Urma says so and the agent has to
+open it again, so results from two versions are never mixed. Wait for a recording
+or export to finish before opening it. Your file is never changed or removed.
 
 Inline images have a fixed 8 MiB response limit; resource reads have a fixed
 32 MiB limit. See [tool-specific limits](https://github.com/sajidurdev/urma/blob/main/docs/TOOLS.md#limits-and-errors)

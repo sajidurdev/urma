@@ -6,7 +6,7 @@ import { UrmaError } from "../core/errors.js";
 import { frameCropGeometry, validateFrameCrop, type FrameCrop } from "../core/frame-crop.js";
 import type { InvestigationRef } from "../core/ids.js";
 import { analyzeVisualDelta, type VisualDelta } from "../core/visual-delta.js";
-import { verifyPinnedLocalVideo } from "../sources/local.js";
+import { checkLocalVideo, readLocalVideo } from "../sources/local.js";
 import type { ResolvedSource } from "../sources/types.js";
 import type { UrmaStore } from "../store/store.js";
 import { Ffmpeg, type RgbFrame } from "../subprocess/ffmpeg.js";
@@ -99,7 +99,7 @@ export class DiscoveryAcquirer {
     const transportArtifactIds = new Set<string>();
     let availableEndMs = endMs;
     if (source.kind === "local") {
-      mediaPath = await verifyPinnedLocalVideo(source.safeMetadata.localSnapshot, this.analyzer.blobs);
+      mediaPath = await checkLocalVideo(source, this.config);
       const timing = source.safeMetadata.videoTiming;
       const coverage = typeof timing === "object" && timing !== null
         ? parseStoredVideoCoverage(timing as Record<string, unknown>) : null;
@@ -136,7 +136,7 @@ export class DiscoveryAcquirer {
       transportArtifactIds.add(selected.parent.artifactId);
       availableEndMs = selected.parent.endMs!;
     }
-    return await this.analyzer.withBudget(signal, async (budget) => {
+    const survey = () => this.analyzer.withBudget(signal, async (budget) => {
       const probe = await new Ffprobe(this.config).inspect(mediaPath, budget.signal);
       const dimensions = probedAnalysisDimensions(probe);
       // Excluded regions are masked in analysis frames only; returned JPEGs stay unaltered.
@@ -375,6 +375,7 @@ export class DiscoveryAcquirer {
       if (Buffer.byteLength(JSON.stringify(result)) > 128 * 1024) throw new UrmaError("OUTPUT_LIMIT_EXCEEDED", "Discovery hints exceed the 128 KiB analysis payload budget; lower the candidate budget");
       return result;
     });
+    return source.kind === "local" ? await readLocalVideo(source, this.config, survey) : await survey();
   }
 }
 

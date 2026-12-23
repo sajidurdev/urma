@@ -394,16 +394,13 @@ export class SourceResolver {
     return { source: this.#saveLocal(await this.#inspectPinned(pinned, signal)), cacheHit: false };
   }
 
-  /** A file that turns out to be unusable must not leave its copy behind. */
+  /** A file that turns out to be unusable must not leave its captions behind. */
   async #inspectPinned(pinned: PinnedLocalBundle, signal?: AbortSignal): Promise<ResolvedSource> {
     try {
       return await inspectLocal(pinned, this.config, signal);
     } catch (error) {
-      // Keep no copy of a file that turned out not to be a video.
-      for (const copy of [pinned.video, pinned.caption]) {
-        if (copy && !this.store.isBlobReferenced(copy.relativePath)) {
-          await this.blobs?.remove(copy.relativePath);
-        }
+      if (pinned.caption && !this.store.isBlobReferenced(pinned.caption.relativePath)) {
+        await this.blobs?.remove(pinned.caption.relativePath);
       }
       throw error;
     }

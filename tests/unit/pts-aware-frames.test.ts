@@ -29,6 +29,7 @@ import { Ffmpeg } from "../../src/subprocess/ffmpeg.js";
 import { Ffprobe } from "../../src/subprocess/ffprobe.js";
 import { type ProcessResult, runChecked } from "../../src/subprocess/runner.js";
 import { candidateKeyForSourceFormat } from "../../src/sources/candidates.js";
+import { identifyLocalVideo } from "../../src/sources/local.js";
 import { BlobStore } from "../../src/store/blob-store.js";
 import type { StoredArtifact } from "../../src/store/store.js";
 import { SqliteStore } from "../../src/store/sqlite-store.js";
@@ -780,7 +781,6 @@ async function pinnedLocalVideo(
   revision: string,
   sourceRef = ctx.resolved.sourceRef,
 ): Promise<ResolvedSource> {
-  const blob = await ctx.blobs.putFile(file);
   const probe = await new Ffprobe(ctx.config).inspect(file);
   const streams = Array.isArray(probe.streams)
     ? (probe.streams as Array<Record<string, unknown>>)
@@ -796,18 +796,12 @@ async function pinnedLocalVideo(
     identity: null,
     sourceRef,
     snapshotRef: { sourceRef, revision },
-    canonicalLocator: path.join(ctx.directory, "replaced-local-path.mp4"),
+    canonicalLocator: file,
     revision,
     safeMetadata: {
       localSnapshot: {
-        version: "local-snapshot-v1",
-        video: {
-          artifactId: blob.artifactId,
-          sha256: blob.sha256,
-          byteSize: blob.byteSize,
-          blobPath: blob.relativePath,
-          extension: null,
-        },
+        version: "local-snapshot-v2",
+        video: await identifyLocalVideo(file),
         caption: null,
       },
       videoTiming: serializeVideoPtsCoverage(coverage),

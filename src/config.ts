@@ -36,7 +36,6 @@ export type UrmaConfig = Readonly<{
     maxTargetedMediaBytes: number;
     maxNavigationCopyBytes: number;
     maxReusableEvidenceMediaBytes: number;
-    maxLocalCopyBytes: number;
     maxRemoteAcquisitionWallMs: number;
     maxFrameSchedulePageTargets: number;
     maxFrameScheduleTargets: number;
@@ -165,11 +164,6 @@ export function loadConfig(
         environment,
         "URMA_MAX_NAVIGATION_COPY_BYTES",
         256 * 1024 * 1024,
-      ),
-      maxLocalCopyBytes: positiveIntegerEnv(
-        environment,
-        "URMA_MAX_LOCAL_COPY_BYTES",
-        10 * 1024 * 1024 * 1024,
       ),
       maxReusableEvidenceMediaBytes: positiveIntegerEnv(
         environment,

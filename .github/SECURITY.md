@@ -35,12 +35,15 @@ content could therefore open a video whose path it knows. Set `URMA_LOCAL_ROOTS`
 limit Urma to chosen folders, or to an empty value to turn local input off.
 
 Urma opens only regular files that ffprobe reads as media with a duration. It does not
-list folders, follow playlists, or change originals, and it keeps no copy of a file it
-refuses. Copies of opened videos are deleted after seven days without use; captions and
-frames already returned stay in the cache. Urma resolves symlinks and junctions and
+list folders, follow playlists, change originals, or copy videos. It keeps nothing from a
+file it refuses; captions and frames already returned stay in the cache. Urma resolves symlinks and junctions and
 checks their final locations. With chosen folders, videos and caption sidecars must be
-inside them; otherwise a linked sidecar that leaves the video's folder is ignored. Selected local video and caption
-bytes are pinned to the snapshot. Public source references omit canonical paths.
+inside them; otherwise a linked sidecar that leaves the video's folder is ignored. These
+rules are checked again before every read, so tightening `URMA_LOCAL_ROOTS` also stops
+videos opened earlier. A snapshot records a video's size, modified time, and a hash of
+sampled content, and output is discarded if they differ before or after a read. A
+deliberate edit outside the samples that keeps the size and restores the modified time is
+not detected. Caption file bytes are pinned to the snapshot. Public source references omit canonical paths.
 
 UNC source inputs additionally require `URMA_ALLOW_UNC=1` or `true`. Installation
 and persistent storage must remain on a user-owned local filesystem. On macOS
@@ -95,7 +98,7 @@ Remote FFmpeg/ffprobe inputs use the validated proxy and a restricted protocol
 list. Local inputs use a read-only file descriptor with an `fd`-only protocol
 list, preventing nested local-manifest file or network references through those
 wrappers. Embedded subtitle extraction reads only the selected supported text
-stream from pinned video bytes; it does not decode audio or video.
+stream from the checked video file; it does not decode audio or video.
 
 ### Limits and cached evidence
 

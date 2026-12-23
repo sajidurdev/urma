@@ -11,7 +11,7 @@ import { validateFrameCrop, type FrameCrop } from "../core/frame-crop.js";
 import { deterministicRequestKey } from "../core/request-key.js";
 import type { InvestigationRef } from "../core/ids.js";
 import type { ResolvedSource } from "../sources/types.js";
-import { verifyPinnedLocalVideo } from "../sources/local.js";
+import { checkLocalVideo, readLocalVideo } from "../sources/local.js";
 import { Ffmpeg, type SelectedFrameTimestamp } from "../subprocess/ffmpeg.js";
 import { Ffprobe } from "../subprocess/ffprobe.js";
 import { collectBinaryVersions } from "../subprocess/versions.js";
@@ -419,10 +419,7 @@ export class FrameAcquirer {
     if (source.kind === "local") {
       let pinnedPath: string;
       try {
-        pinnedPath = await verifyPinnedLocalVideo(
-          source.safeMetadata.localSnapshot,
-          this.blobs,
-        );
+        pinnedPath = await checkLocalVideo(source, this.config);
       } catch (error) {
         if (!allowTargetErrors) throw error;
         for (const time of missing) markTargetError(time, error);
@@ -480,7 +477,7 @@ export class FrameAcquirer {
         if (!allowTargetErrors) throw error;
         for (const time of missing) markTargetError(time, error);
       } else if (pinnedPath && coverage !== null) {
-        // The verified local snapshot contains the full input, so its first frame
+        // The local file is the full input, so its first frame
         // is a valid answer when a target predates the first video PTS.
         for (const time of missing) {
           if (!isInputRelativeTimestampCovered(coverage, time)) {
@@ -701,6 +698,10 @@ export class FrameAcquirer {
         signal,
       );
 
+      // A frame decoded while the local file changed is dropped before it can be saved.
+      const decode = async <T>(run: () => Promise<T>): Promise<T> =>
+        source.kind === "local" ? await readLocalVideo(source, this.config, run) : await run();
+
       const extractAndStore = async (
         atMs: number,
         media: FrameMedia,
@@ -721,7 +722,7 @@ export class FrameAcquirer {
         const cropGeometry = decoded ? undefined : await measureDiagnosticAsync(
           trace,
           "ffmpegExactFrameExtractionMs",
-          () => ffmpeg.extractJpeg(media.path, media.seekMs, output, signal, crop, onSelected),
+          () => decode(() => ffmpeg.extractJpeg(media.path, media.seekMs, output, signal, crop, onSelected)),
           frameIndex,
         );
         await measureDiagnosticAsync(
@@ -819,7 +820,7 @@ export class FrameAcquirer {
               decoded = await measureDiagnosticAsync(
                 trace,
                 "ffmpegExactFrameExtractionMs",
-                () => ffmpeg.extractJpegWindow(cluster[0]!.media.path, cluster.map((item) => item.media.seekMs), directory, signal),
+                () => decode(() => ffmpeg.extractJpegWindow(cluster[0]!.media.path, cluster.map((item) => item.media.seekMs), directory, signal)),
                 frameIndexForTime(cluster[0]!.atMs),
               );
             } catch (error) {

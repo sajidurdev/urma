@@ -5,7 +5,6 @@ import {
   timingSafeEqual,
 } from "node:crypto";
 import { exactText, looseText, writtenWithoutSpaces } from "../core/search-text.js";
-import { parseLocalSnapshot, pruneLocalVideoCopies } from "../sources/local.js";
 import {
   FrameAcquirer,
   exactFrameRequestKey,
@@ -804,14 +803,6 @@ export class EvidenceService {
       signal,
       input.freshness ?? "reuse",
     );
-    if (resolved.source.kind === "local") {
-      await pruneLocalVideoCopies(
-        this.store,
-        this.blobs,
-        this.config.limits.maxLocalCopyBytes,
-        parseLocalSnapshot(resolved.source.safeMetadata.localSnapshot)?.video.blobPath,
-      );
-    }
     const investigationRef = createInvestigationRef();
     const now = new Date().toISOString();
     this.store.createInvestigation({

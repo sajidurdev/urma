@@ -64,8 +64,13 @@ See [supported sources](../README.md#supported-sources-and-limitations).
 Each inspection creates an investigation pinned to a snapshot. Later calls
 keep that snapshot even if another inspection refreshes the source. For a known
 remote URL or `sourceRef`, `reuse` opens the latest saved snapshot; `refresh`
-resolves it again. A direct local path is always checked and pinned again.
+resolves it again. A direct local path is always checked again.
 A local `sourceRef` with `reuse` reopens its saved snapshot without rereading the path.
+
+A local video is read in place, not copied. Urma checks its size, modified time, and
+sampled content before and after every read. If the file was changed, moved, or deleted,
+calls that need it fail with `SOURCE_UNAVAILABLE`; inspect it again and use the new
+investigation. Captions and frames already returned stay available.
 Frames can be requested immediately; captions and overviews are optional.
 
 ### Caption tracks

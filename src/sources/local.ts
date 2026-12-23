@@ -1,7 +1,8 @@
-import { lstat, realpath, stat } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { lstat, open, realpath, stat } from "node:fs/promises";
 import path from "node:path";
 import type { UrmaConfig } from "../config.js";
-import { UrmaError } from "../core/errors.js";
+import { normalizeError, UrmaError } from "../core/errors.js";
 import {
   artifactHashFromId,
   localSourceRef,
@@ -11,6 +12,7 @@ import {
   type ArtifactId,
   type SourceRef,
 } from "../core/ids.js";
+import type { ResolvedSource } from "./types.js";
 import type { BlobStore, BlobWrite } from "../store/blob-store.js";
 import type { UrmaStore } from "../store/store.js";
 
@@ -50,15 +52,23 @@ export type LocalPinnedBlob = Readonly<{
   extension: string | null;
 }>;
 
+/** Tells one version of a video file from another without reading all of it. */
+export type LocalVideoIdentity = Readonly<{
+  size: number;
+  mtimeNs: string;
+  /** SHA-256 of blocks spread evenly over the file, or of the whole file when it is small. */
+  sample: string;
+}>;
+
 export type LocalSnapshot = Readonly<{
-  version: "local-snapshot-v1";
-  video: LocalPinnedBlob;
+  version: "local-snapshot-v2";
+  video: LocalVideoIdentity;
   caption: LocalPinnedBlob | null;
 }>;
 
 export type PinnedLocalBundle = Readonly<{
   identity: LocalBundleIdentity;
-  video: BlobWrite;
+  video: LocalVideoIdentity;
   caption: BlobWrite | null;
 }>;
 
@@ -88,8 +98,8 @@ export function localSnapshotForBundle(
   bundle: PinnedLocalBundle,
 ): LocalSnapshot {
   return {
-    version: "local-snapshot-v1",
-    video: localPinnedBlob(bundle.video, null),
+    version: "local-snapshot-v2",
+    video: bundle.video,
     caption: bundle.caption === null
       ? null
       : localPinnedBlob(
@@ -140,69 +150,174 @@ function parsePinnedBlob(value: unknown): LocalPinnedBlob | null | undefined {
 }
 
 export function parseLocalSnapshot(value: unknown): LocalSnapshot | null {
-  if (!record(value) || value.version !== "local-snapshot-v1") return null;
-  const video = parsePinnedBlob(value.video);
+  if (!record(value) || value.version !== "local-snapshot-v2" || !record(value.video)) return null;
+  const { size, mtimeNs, sample } = value.video;
   const caption = parsePinnedBlob(value.caption);
-  if (video === null || video === undefined || caption === undefined) return null;
-  if (video.extension !== null) return null;
-  return { version: "local-snapshot-v1", video, caption };
+  if (
+    typeof size !== "number" || !Number.isSafeInteger(size) || size < 0 ||
+    typeof mtimeNs !== "string" || !/^-?\d{1,20}$/u.test(mtimeNs) ||
+    typeof sample !== "string" || !/^[0-9a-f]{64}$/u.test(sample) ||
+    caption === undefined
+  ) return null;
+  return { version: "local-snapshot-v2", video: { size, mtimeNs, sample }, caption };
 }
 
-/** Drop local video copies nobody has needed lately. Never fails the caller. */
-export async function pruneLocalVideoCopies(
+/** Earlier versions kept a private copy of every local video. Never fails the caller. */
+export async function removeOldVideoCopies(
   store: Pick<UrmaStore, "listLocalVideoCopies">,
-  blobs: Pick<BlobStore, "pruneCopies">,
-  maxBytes: number,
-  keep?: string,
+  blobs: Pick<BlobStore, "removeCopies">,
 ): Promise<void> {
   try {
-    await blobs.pruneCopies(store.listLocalVideoCopies(), maxBytes, keep);
+    await blobs.removeCopies(store.listLocalVideoCopies());
   } catch {
     // Cleanup is best effort; the next start tries again.
   }
 }
 
-/** Pin the admitted local bundle as immutable, content-addressed blobs */
+const SAMPLE_BLOCKS = 16;
+const SAMPLE_BLOCK_BYTES = 64 * 1024;
+/** Identities already sampled in this process, valid while every file time stays the same. */
+const sampled = new Map<string, Readonly<{ stamp: string; identity: LocalVideoIdentity }>>();
+
+function changedLocalVideo(reason: string, message: string, cause?: unknown): UrmaError {
+  return new UrmaError("SOURCE_UNAVAILABLE", message, {
+    detail: { reason },
+    ...(cause === undefined ? {} : { cause }),
+  });
+}
+
+/**
+ * Size and modified time change with almost every edit; the sampled content also catches a
+ * replacement that kept both. The change time alone is not used as a difference, because
+ * cloud storage and backup tools alter it without touching the content.
+ */
+export async function identifyLocalVideo(file: string): Promise<LocalVideoIdentity> {
+  const stampOf = (info: { dev: bigint; ino: bigint; size: bigint; mtimeNs: bigint; ctimeNs: bigint }) =>
+    `${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}`;
+  const known = sampled.get(file);
+  if (known && known.stamp === stampOf(await stat(file, { bigint: true }))) return known.identity;
+  const handle = await open(file, "r");
+  try {
+    const before = await handle.stat({ bigint: true });
+    const size = Number(before.size);
+    const hash = createHash("sha256");
+    const block = Buffer.alloc(SAMPLE_BLOCK_BYTES);
+    const last = Math.max(0, size - SAMPLE_BLOCK_BYTES);
+    // Blocks overlap or touch in a file up to a mebibyte, so all of it is read.
+    for (let index = 0; index < SAMPLE_BLOCKS; index += 1) {
+      const { bytesRead } = await handle.read(block, 0, block.length, Math.floor(last * index / (SAMPLE_BLOCKS - 1)));
+      hash.update(block.subarray(0, bytesRead));
+    }
+    const after = await handle.stat({ bigint: true });
+    if (after.size !== before.size || after.mtimeNs !== before.mtimeNs) {
+      throw changedLocalVideo(
+        "local-file-changing",
+        "The local video is still being written; inspect it again when it is finished",
+      );
+    }
+    const identity = { size, mtimeNs: String(before.mtimeNs), sample: hash.digest("hex") };
+    sampled.set(file, { stamp: stampOf(after), identity });
+    return identity;
+  } finally {
+    await handle.close();
+  }
+}
+
+function sameVideo(left: LocalVideoIdentity, right: LocalVideoIdentity): boolean {
+  return left.size === right.size && left.mtimeNs === right.mtimeNs && left.sample === right.sample;
+}
+
+/** Record the video's identity and keep the small caption file, so both stay tied to one version. */
 export async function pinLocalBundle(
   identity: LocalBundleIdentity,
-  blobs: Pick<BlobStore, "putFile"> & Partial<Pick<BlobStore, "touch">>,
+  blobs: Pick<BlobStore, "putFile">,
 ): Promise<PinnedLocalBundle> {
-  const video = await blobs.putFile(identity.canonicalPath);
-  // A copy's mtime is its last use; cleanup goes by it.
-  await blobs.touch?.(video.absolutePath);
+  const video = await identifyLocalVideo(identity.canonicalPath);
   const caption = identity.captionSidecar === null
     ? null
     : await blobs.putFile(identity.captionSidecar);
   return { identity, video, caption };
 }
 
-/** Resolve the retained local video blob or fail closed */
-export async function verifyPinnedLocalVideo(
-  value: unknown,
-  blobs: Pick<BlobStore, "verify"> & Partial<Pick<BlobStore, "touch">>,
-): Promise<string> {
-  const snapshot = parseLocalSnapshot(value);
-  if (!snapshot) {
-    throw new UrmaError(
-      "SOURCE_UNAVAILABLE",
-      "The local investigation has no valid pinned video snapshot; inspect the source again",
-      { detail: { reason: "local-snapshot-missing" } },
-    );
-  }
+async function checkIdentity(file: string, expected: LocalVideoIdentity): Promise<string> {
+  let observed: LocalVideoIdentity;
   try {
-    const file = await blobs.verify(snapshot.video.artifactId, snapshot.video.blobPath);
-    await blobs.touch?.(file);
-    return file;
+    observed = await identifyLocalVideo(file);
   } catch (error) {
-    throw new UrmaError(
-      "SOURCE_UNAVAILABLE",
-      "The pinned local video snapshot is unavailable; inspect the source again",
-      { detail: { reason: "local-snapshot-blob-unavailable" }, cause: error },
+    if (error instanceof UrmaError) throw error;
+    throw changedLocalVideo(
+      "local-file-unavailable",
+      "The local video can no longer be read; check that it was not moved or deleted, then inspect the source again",
+      error,
     );
   }
+  if (!sameVideo(observed, expected)) {
+    throw changedLocalVideo(
+      "local-file-changed",
+      "The local video changed after it was inspected; inspect the source again and use the new investigation",
+    );
+  }
+  return file;
 }
 
-/** Derive a local revision from video and sidecar content */
+/** The original video, if it is still allowed and still the version that was inspected. */
+export async function checkLocalVideo(
+  source: Pick<ResolvedSource, "canonicalLocator" | "safeMetadata">,
+  config: LocalPathRules,
+): Promise<string> {
+  const snapshot = parseLocalSnapshot(source.safeMetadata.localSnapshot);
+  if (!snapshot) {
+    throw changedLocalVideo(
+      "local-snapshot-missing",
+      "The local investigation does not say which version of the video it used; inspect the source again",
+    );
+  }
+  let file: string;
+  try {
+    // Allowed folders may have changed since the video was inspected.
+    file = (await resolveLocalPath(source.canonicalLocator, config)).canonicalPath;
+  } catch (error) {
+    if (!(error instanceof UrmaError) || error.code !== "LOCAL_FILE_NOT_FOUND") throw error;
+    throw changedLocalVideo(
+      "local-file-unavailable",
+      "The local video was moved or deleted after it was inspected; find it and inspect the source again",
+      error,
+    );
+  }
+  return await checkIdentity(file, snapshot.video);
+}
+
+/** Nothing read while the file changed may be used, so the check runs again after the read. */
+async function readChecked<T>(check: () => Promise<string>, read: (file: string) => Promise<T>): Promise<T> {
+  const file = await check();
+  let result: T;
+  try {
+    result = await read(file);
+  } catch (error) {
+    if (normalizeError(error).code !== "CANCELLED") await check();
+    throw error;
+  }
+  await check();
+  return result;
+}
+
+export async function readLocalVideo<T>(
+  source: Pick<ResolvedSource, "canonicalLocator" | "safeMetadata">,
+  config: LocalPathRules,
+  read: (file: string) => Promise<T>,
+): Promise<T> {
+  return await readChecked(() => checkLocalVideo(source, config), read);
+}
+
+/** Like readLocalVideo, for a file whose snapshot is not saved yet. */
+export async function readPinnedVideo<T>(
+  bundle: PinnedLocalBundle,
+  read: (file: string) => Promise<T>,
+): Promise<T> {
+  return await readChecked(() => checkIdentity(bundle.identity.canonicalPath, bundle.video), read);
+}
+
+/** Derive a local revision from the video's identity and the sidecar content */
 export function localSnapshotRevision(bundle: PinnedLocalBundle): string {
   const caption = bundle.caption === null
     ? null
@@ -214,9 +329,9 @@ export function localSnapshotRevision(bundle: PinnedLocalBundle): string {
       byteSize: bundle.caption.byteSize,
       extension: extensionForCaption(bundle.identity.captionSidecar ?? ""),
     };
-  return `local:v3:${sha256(stableJson({
-    version: 3,
-    video: { sha256: bundle.video.sha256, byteSize: bundle.video.byteSize },
+  return `local:v4:${sha256(stableJson({
+    version: 4,
+    video: bundle.video,
     caption,
   }))}`;
 }

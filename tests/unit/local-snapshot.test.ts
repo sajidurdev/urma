@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, open, rm, stat, utimes, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { loadConfig } from "../../src/config.js";
 import {
+  identifyLocalVideo,
   localSnapshotForBundle,
   localSnapshotRevision,
   parseLocalSnapshot,
@@ -31,7 +32,6 @@ test("local snapshot revisions distinguish same-size replacements and pin sideca
   const firstPinned = await pinLocalBundle(firstBundle, blobs);
   const firstRevision = localSnapshotRevision(firstPinned);
   const firstSnapshot = localSnapshotForBundle(firstPinned);
-  const firstBytes = await readFile(firstPinned.video.absolutePath);
   const before = await stat(video);
 
   await writeFile(video, Buffer.alloc(128, 0x42));
@@ -43,14 +43,6 @@ test("local snapshot revisions distinguish same-size replacements and pin sideca
   const secondBundle = await resolveLocalBundle(video, config);
   const secondPinned = await pinLocalBundle(secondBundle, blobs);
   assert.notEqual(localSnapshotRevision(secondPinned), firstRevision);
-  assert.deepEqual(
-    await readFile(firstPinned.video.absolutePath),
-    firstBytes,
-  );
-  assert.notDeepEqual(
-    await readFile(secondPinned.video.absolutePath),
-    firstBytes,
-  );
   assert.equal(parseLocalSnapshot(firstSnapshot)?.caption, null);
 
   await writeFile(path.join(root, "video.vtt"), "WEBVTT\n");
@@ -59,4 +51,32 @@ test("local snapshot revisions distinguish same-size replacements and pin sideca
     blobs,
   );
   assert(parseLocalSnapshot(localSnapshotForBundle(withCaption))?.caption);
+});
+
+test("a large video is told apart by time or sampled content, not by harmless attribute changes", async (t) => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "urma-local-identity-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const video = path.join(directory, "video.mp4");
+  await writeFile(video, Buffer.alloc(8 * 1024 * 1024, 0x41));
+  const first = await identifyLocalVideo(video);
+  const { atime, mtime } = await stat(video);
+
+  // Backup and cloud tools change attributes, which moves the change time only.
+  await chmod(video, 0o444);
+  await chmod(video, 0o644);
+  assert.deepEqual(await identifyLocalVideo(video), first);
+
+  const write = async (position: number) => {
+    const handle = await open(video, "r+");
+    await handle.write(Buffer.from("edited"), 0, 6, position);
+    await handle.close();
+  };
+  await write(100_000); // between two sampled blocks: the modified time shows it
+  const between = await identifyLocalVideo(video);
+  assert.equal(between.sample, first.sample);
+  assert.notEqual(between.mtimeNs, first.mtimeNs);
+
+  await write(0); // inside a sampled block, with the old modified time put back
+  await utimes(video, atime, mtime);
+  assert.notEqual((await identifyLocalVideo(video)).sample, first.sample);
 });

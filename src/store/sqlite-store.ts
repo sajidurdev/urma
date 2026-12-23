@@ -643,7 +643,7 @@ export class SqliteStore implements UrmaStore {
       `SELECT 1 FROM artifact_contents WHERE blob_path=?
        UNION ALL
        SELECT 1 FROM source_snapshots
-       WHERE json_extract(descriptor_json,'$.safeMetadata.localSnapshot.video.blobPath')=?
+       WHERE json_extract(descriptor_json,'$.safeMetadata.localSnapshot.caption.blobPath')=?
        LIMIT 1`,
     ).get(blobPath, blobPath) !== undefined;
   }

@@ -26,6 +26,7 @@ import {
   localSnapshotForBundle,
   localSnapshotRevision,
   pinLocalBundle,
+  readPinnedVideo,
   resolveLocalBundle,
   type PinnedLocalBundle,
 } from "./local.js";
@@ -604,11 +605,12 @@ export async function inspectLocal(
   const revision = localSnapshotRevision(pinned);
   let probe: Record<string, unknown>;
   try {
-    probe = await new Ffprobe(config).inspect(pinned.video.absolutePath, signal);
+    probe = await readPinnedVideo(pinned, (file) => new Ffprobe(config).inspect(file, signal));
   } catch (error) {
     const normalized = normalizeError(error);
     if (
       normalized.code === "CANCELLED" ||
+      String(normalized.detail.reason).startsWith("local-file-") ||
       normalized.code === "REQUIRED_BINARY_MISSING" ||
       normalized.code === "REQUIRED_BINARY_UNSUPPORTED"
     ) {

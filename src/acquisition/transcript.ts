@@ -18,7 +18,7 @@ import { ensureRemoteProxy, type RemoteOperationContext } from "../remote/operat
 import { collectBinaryVersions } from "../subprocess/versions.js";
 import { URMA_VERSION } from "../version.js";
 import type { CaptionTrackSummary, ResolvedSource } from "../sources/types.js";
-import { parseLocalSnapshot, verifyPinnedLocalVideo } from "../sources/local.js";
+import { parseLocalSnapshot, readLocalVideo } from "../sources/local.js";
 import { Ffmpeg } from "../subprocess/ffmpeg.js";
 import { startAcquisition } from "./records.js";
 import {
@@ -424,13 +424,11 @@ export class TranscriptAcquirer {
       let body: string;
       let extension: string;
       let bytes: Buffer;
-      let inputArtifactId: ArtifactId | undefined;
       if (selected.embedded) {
-        const snapshot = source.kind === "local" ? parseLocalSnapshot(source.safeMetadata.localSnapshot) : null;
-        if (!snapshot) throw new UrmaError("CAPTIONS_UNAVAILABLE", "Embedded subtitles require a pinned local video; inspect the local file again");
-        const video = await verifyPinnedLocalVideo(source.safeMetadata.localSnapshot, this.blobs);
-        bytes = await new Ffmpeg(this.config).textSubtitles(video, selected.embedded.streamIndex, signal);
-        body = bytes.toString("utf8"); extension = ".vtt"; inputArtifactId = snapshot.video.artifactId;
+        if (source.kind !== "local") throw new UrmaError("CAPTIONS_UNAVAILABLE", "Embedded subtitles require a local video; inspect the local file again");
+        const { streamIndex } = selected.embedded;
+        bytes = await readLocalVideo(source, this.config, (video) => new Ffmpeg(this.config).textSubtitles(video, streamIndex, signal));
+        body = bytes.toString("utf8"); extension = ".vtt";
       } else if (selected.kind === "sidecar") {
         const snapshot = source.kind === "local"
           ? parseLocalSnapshot(source.safeMetadata.localSnapshot)
@@ -555,7 +553,7 @@ export class TranscriptAcquirer {
           trackRef: selected.trackRef,
           displayName: selected.displayName,
           captionArtifactId: blob.artifactId,
-          ...(selected.embedded ? { embedded: selected.embedded, inputArtifactId } : {}),
+          ...(selected.embedded ? { embedded: selected.embedded } : {}),
         },
       };
       this.store.putTranscript(track, parsed);
@@ -586,7 +584,7 @@ export class TranscriptAcquirer {
           version: "transcript-parser",
           urmaVersion: URMA_VERSION,
           ...versions,
-          ...(selected.embedded ? { embedded: selected.embedded, inputArtifactId, timeline: "container-origin-relative" } : {}),
+          ...(selected.embedded ? { embedded: selected.embedded, timeline: "container-origin-relative" } : {}),
         },
         createdAt: acquiredAt,
       };
