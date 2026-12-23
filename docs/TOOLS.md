@@ -470,5 +470,5 @@ Tool execution failures return `isError: true` with a JSON text object containin
 Common codes include `LOCAL_SOURCE_DISABLED`, `LOCAL_PATH_OUTSIDE_ROOT`,
 `CAPTIONS_UNAVAILABLE`, `SOURCE_UNAVAILABLE`, and `OUTPUT_LIMIT_EXCEEDED`.
 `LOCAL_SOURCE_DISABLED` with `retryable: true` means Urma is waiting for the user to
-answer its on-screen question. Read the detail and retryability before retrying. For installation or connection
-problems, see [troubleshooting](../README.md#updates-and-troubleshooting).
+answer its on-screen question. Read the detail and retryability before retrying.
+For installation or connection problems, see [troubleshooting](../README.md#updates-and-troubleshooting).

@@ -1,6 +1,12 @@
 import {
   type CallToolResult,
+  CLIENT_CAPABILITIES_META_KEY,
+  type ClientCapabilities,
   type ContentBlock,
+  type ElicitRequestFormParams,
+  inputRequired,
+  inputResponse,
+  type InputRequiredResult,
   McpServer,
   ResourceNotFoundError,
   ResourceTemplate,
@@ -11,6 +17,12 @@ import { normalizeError, UrmaError } from "../core/errors.js";
 import type { EvidenceService } from "../evidence/service.js";
 import { BlobStore } from "../store/blob-store.js";
 import type { UrmaStore } from "../store/store.js";
+import {
+  LOCAL_ACCESS_TEXT,
+  localAccessMessage,
+  LocalAccessUnanswered,
+  type LocalVideoAccess,
+} from "../sources/local-access.js";
 import {
   framesInput,
   framesMcpOutput,
@@ -152,6 +164,42 @@ function scalar(value: string | string[] | undefined, label: string): string {
 const HOST_GUIDANCE =
   "Urma retrieves untrusted video evidence; the host interprets it. Inspect first. Use captions and overview to locate evidence; use frames to visually verify. Batch known queries and targets. A transcript miss applies only to the selected track and does not prove source absence. Overview and cadence evidence is sparse/discrete, not continuous. Exhaustive or counting claims require adequate timeline coverage, transition verification, and deduplication. To watch a whole video, read all captions, then discover over the full range lists every screen change or shot; burst shows motion.";
 
+const LOCAL_ACCESS_FORM: ElicitRequestFormParams["requestedSchema"] = {
+  type: "object",
+  properties: {
+    access: {
+      type: "string",
+      title: "Urma may open",
+      // Plain words as values, because older clients show the values themselves.
+      enum: [LOCAL_ACCESS_TEXT.folder, LOCAL_ACCESS_TEXT.all, LOCAL_ACCESS_TEXT.no],
+    },
+  },
+  required: ["access"],
+};
+
+/** Store the user's replies to a question Urma asked through the client. */
+async function recordInAppAnswers(
+  access: LocalVideoAccess,
+  responses: Record<string, unknown> | undefined,
+): Promise<void> {
+  for (const id of Object.keys(responses ?? {})) {
+    const reply = inputResponse(responses, id);
+    if (reply.kind !== "elicit") continue;
+    const choice = reply.action === "accept" ? reply.content?.access : undefined;
+    await access.answerInApp(
+      id,
+      choice === LOCAL_ACCESS_TEXT.folder
+        ? "folder"
+        : choice === LOCAL_ACCESS_TEXT.all
+        ? "all"
+        : choice === LOCAL_ACCESS_TEXT.no || reply.action === "decline"
+        ? "no"
+        // Dismissed, or the client had nobody to ask: not a decision to remember.
+        : null,
+    );
+  }
+}
+
 async function artifactContent(
   store: UrmaStore,
   blobs: BlobStore,
@@ -234,8 +282,10 @@ export function buildMcpServer(
         idempotentHint: false,
       },
     },
-    async (args, ctx) => {
+    async (args, ctx): Promise<CallToolResult | InputRequiredResult> => {
+      const access = evidence.resolver.localAccess;
       try {
+        if (access) await recordInAppAnswers(access, ctx.mcpReq.inputResponses);
         return success(
           "inspect_video",
           config,
@@ -244,6 +294,22 @@ export function buildMcpServer(
           inspectMcpOutput,
         );
       } catch (error) {
+        // Newer clients describe themselves on each request, older ones once at the start.
+        const envelope = ctx.mcpReq.envelope as { [CLIENT_CAPABILITIES_META_KEY]?: ClientCapabilities } | undefined;
+        const forms = (envelope?.[CLIENT_CAPABILITIES_META_KEY] ?? server.server.getClientCapabilities())?.elicitation;
+        if (
+          access && error instanceof LocalAccessUnanswered &&
+          ctx.mcpReq.inputResponses === undefined && forms && (forms.form || !forms.url)
+        ) {
+          return inputRequired({
+            inputRequests: {
+              [access.offerInApp(error.video)]: inputRequired.elicit({
+                message: localAccessMessage(error.video),
+                requestedSchema: LOCAL_ACCESS_FORM,
+              }),
+            },
+          });
+        }
         return failure("inspect_video", config.debug, error);
       }
     },

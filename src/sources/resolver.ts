@@ -419,11 +419,8 @@ export class SourceResolver {
         { detail: { reason: "local-snapshot-unavailable" } },
       );
     }
-    await this.localAccess?.require(input);
-    return await pinLocalBundle(
-      await resolveLocalBundle(input, { ...this.config, anyFolder: this.localAccess !== null }),
-      blobs,
-    );
+    const rules = await this.localAccess?.rules(input) ?? this.config;
+    return await pinLocalBundle(await resolveLocalBundle(input, rules), blobs);
   }
 
   #canonicalLocator(source: StoredSource, snapshot: StoredSourceSnapshot): string {

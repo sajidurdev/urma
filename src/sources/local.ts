@@ -14,10 +14,10 @@ import {
 import type { BlobStore, BlobWrite } from "../store/blob-store.js";
 import type { UrmaStore } from "../store/store.js";
 
-function isUnc(value: string): boolean {
+export function isUnc(value: string): boolean {
   return value.startsWith("\\\\") || value.startsWith("//");
 }
-function within(root: string, candidate: string): boolean {
+export function within(root: string, candidate: string): boolean {
   const relative = path.relative(root, candidate);
   return (
     relative === "" ||

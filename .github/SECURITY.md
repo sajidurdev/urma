@@ -29,13 +29,17 @@ or backports to older versions.
 
 ### Local files and storage
 
-Local input is off until the user says yes in a window that Urma opens itself, or
-`URMA_LOCAL_ROOTS` is configured. A yes covers every local video, for every client
-that uses the same data directory, including clients whose own file access is
-narrower. It is stored in `local-access.json`; a program that can already write
-there as the user can grant it. With `URMA_LOCAL_ROOTS`, videos and caption sidecars
-must be inside those folders and Urma never asks. They must be regular files. Urma resolves symlinks and
-junctions and checks their final locations. Selected local video and caption
+Local input is off until the user allows it, or `URMA_LOCAL_ROOTS` is configured.
+Urma asks in a window it opens itself, naming the video and its resolved folder. The
+user can allow that folder or all videos. If no window can be shown, Urma asks through
+the client's own form (MCP elicitation) and trusts the client to put it to the user.
+Nothing an agent passes to a tool counts as permission.
+
+Permission applies to every client that uses the same data directory, including clients
+whose own file access is narrower. It is stored in `local-access.json`; a program that
+can already write there as the user can grant it. With `URMA_LOCAL_ROOTS`, only those
+folders are allowed and Urma never asks. Videos and caption sidecars must be regular
+files. Urma resolves symlinks and junctions and checks their final locations. Selected local video and caption
 bytes are pinned to the snapshot. Public source references omit canonical paths.
 
 UNC source inputs additionally require `URMA_ALLOW_UNC=1` or `true`. Installation

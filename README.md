@@ -119,27 +119,21 @@ Set environment variables in your client's Urma `env` entry, then restart the cl
 
 ### Local videos
 
-The first time an agent opens a video on your computer, Urma shows a Yes/No window.
-**Yes** covers every video on the computer, in every app that uses Urma, and is
-remembered. **No** lasts until you restart the app. To take back a yes, delete
-`local-access.json` from [Urma's folder](#storage-and-optional-settings) and
-restart your apps. Network paths stay blocked.
+There is nothing to set up. The first time an agent opens a video on your computer,
+Urma asks you in its own window:
 
-To limit Urma to certain folders instead, or on a computer without a screen, add
-`URMA_LOCAL_ROOTS` with their absolute paths. Urma then never asks. Separate multiple paths with `;` on Windows or `:`
-on macOS/Linux. Merge this macOS/Linux example into `env`, keeping `URMA_DATA_DIR`:
+- **Only this folder** allows that folder and the folders inside it. Urma asks again
+  before opening a video somewhere else.
+- **All my videos** allows every video on the computer.
+- **Don't allow** opens nothing. Urma will not ask again until you restart the app.
 
-```json
-{
-  "URMA_LOCAL_ROOTS": "/home/you/Videos:/home/you/Demos"
-}
-```
-
-On Windows, a single folder could be `"URMA_LOCAL_ROOTS": "C:\\Users\\you\\Videos"`.
-Urma checks resolved symlink and junction targets as well as the supplied path.
+Urma remembers what you allow, for every app that uses it. If it cannot show a window,
+it asks inside your AI app when the app supports that. To take permission back, delete
+`local-access.json` from [Urma's folder](#storage-and-optional-settings) and restart
+your apps. Network paths stay blocked.
 
 For `demo.mp4`, Urma looks beside the video for `demo.vtt`, then `demo.srt`.
-With `URMA_LOCAL_ROOTS`, they must also be inside an allowed folder. Embedded SubRip,
+They must also be inside a folder you allowed. Embedded SubRip,
 WebVTT, and `mov_text` text subtitles are supported; bitmap subtitles are not.
 A caption file takes priority over embedded tracks unless the agent selects a track.
 
@@ -160,7 +154,11 @@ npx -y urma-mcp@latest setup --data-dir "/absolute/path/to/Urma"
 Use the same directory in your MCP configuration. It must be
 user-owned and local; network and UNC installation directories are unsupported.
 
-- `URMA_ALLOW_UNC=1` or `true` permits UNC video inputs within allowed roots.
+- `URMA_LOCAL_ROOTS` fixes the allowed folders, and Urma then never asks. Use it for
+  servers and managed computers. Give absolute paths, separated by `;` on Windows or
+  `:` on macOS/Linux, such as `"C:\\Users\\you\\Videos"` or
+  `"/home/you/Videos:/home/you/Demos"`.
+- `URMA_ALLOW_UNC=1` or `true` permits UNC video inputs you have allowed.
   It does not permit a UNC installation directory.
 - `URMA_DEBUG=1` or `true` enables diagnostics on stderr. `URMA_DEBUG_FILE` also
   appends JSONL logs to a file when debugging is enabled. Review logs before sharing.
