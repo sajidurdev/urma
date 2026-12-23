@@ -84,7 +84,11 @@ You need:
 3. Save the configuration and restart your client. Check that it lists
    `inspect_video`, `search_transcript`, `read_transcript`, `get_overview`, and `get_frames`.
 4. Give your agent a public video URL and a question, such as the [example](#example).
-   For a local file, Urma [asks you once](#local-videos).
+   For a video on your computer, give its full path.
+
+> [!NOTE]
+> Installing Urma lets your AI app open any video on this computer. Pictures and
+> captions from a video go to that app. You can [limit it to certain folders](#local-videos).
 
 `@latest` selects the newest published npm release. See
 [GitHub Releases](https://github.com/sajidurdev/urma/releases) and
@@ -119,21 +123,26 @@ Set environment variables in your client's Urma `env` entry, then restart the cl
 
 ### Local videos
 
-There is nothing to set up. The first time an agent opens a video on your computer,
-your AI app shows a question from Urma:
+Urma can open any video on your computer, so there is nothing to set up. It never
+changes your files, and it refuses photos, documents and other files that are not
+video or audio, even if they are renamed. Network paths are blocked.
 
-- **Only this folder** allows that folder and the folders inside it. Urma asks again
-  before opening a video somewhere else.
-- **All my videos** allows every video on the computer.
-- **Don't allow** opens nothing. Urma will not ask again until you restart the app.
+To limit Urma to certain folders, add `URMA_LOCAL_ROOTS` with their absolute paths.
+Set it to an empty value to turn local videos off. Separate multiple paths with `;` on
+Windows or `:` on macOS/Linux. Merge this macOS/Linux example into `env`, keeping
+`URMA_DATA_DIR`:
 
-Urma remembers what you allow, for every app that uses it. If your app cannot show the
-question, Urma opens a small window with the same choices. To take permission back, delete
-`local-access.json` from [Urma's folder](#storage-and-optional-settings) and restart
-your apps. Network paths stay blocked.
+```json
+{
+  "URMA_LOCAL_ROOTS": "/home/you/Videos:/home/you/Demos"
+}
+```
+
+On Windows, a single folder could be `"URMA_LOCAL_ROOTS": "C:\\Users\\you\\Videos"`.
+Urma checks resolved symlink and junction targets as well as the supplied path.
 
 For `demo.mp4`, Urma looks beside the video for `demo.vtt`, then `demo.srt`.
-They must also be inside a folder you allowed. Embedded SubRip,
+If you limit folders, these caption files must be inside them too. Embedded SubRip,
 WebVTT, and `mov_text` text subtitles are supported; bitmap subtitles are not.
 A caption file takes priority over embedded tracks unless the agent selects a track.
 
@@ -154,11 +163,7 @@ npx -y urma-mcp@latest setup --data-dir "/absolute/path/to/Urma"
 Use the same directory in your MCP configuration. It must be
 user-owned and local; network and UNC installation directories are unsupported.
 
-- `URMA_LOCAL_ROOTS` fixes the allowed folders, and Urma then never asks. Use it for
-  servers and managed computers. Give absolute paths, separated by `;` on Windows or
-  `:` on macOS/Linux, such as `"C:\\Users\\you\\Videos"` or
-  `"/home/you/Videos:/home/you/Demos"`.
-- `URMA_ALLOW_UNC=1` or `true` permits UNC video inputs you have allowed.
+- `URMA_ALLOW_UNC=1` or `true` permits UNC video inputs within allowed roots.
   It does not permit a UNC installation directory.
 - `URMA_DEBUG=1` or `true` enables diagnostics on stderr. `URMA_DEBUG_FILE` also
   appends JSONL logs to a file when debugging is enabled. Review logs before sharing.
@@ -202,7 +207,7 @@ for caption, sampling, and analysis bounds.
   are best effort. yt-dlp support alone does not guarantee Urma compatibility.
   For Loom, the first exact frame can download a complete copy, subject to the
   [acquisition limits](#acquisition-limits).
-- **Local videos:** regular files on this computer once you allow it, with
+- **Local videos:** regular files on this computer, or only in folders you choose, with
   matching caption files or supported embedded text subtitles.
 - **Unsupported sources:** live or upcoming streams, playlists of multiple
   videos, private or login-required videos, paid access, and DRM-protected media.

@@ -14,10 +14,10 @@ import {
 import type { BlobStore, BlobWrite } from "../store/blob-store.js";
 import type { UrmaStore } from "../store/store.js";
 
-export function isUnc(value: string): boolean {
+function isUnc(value: string): boolean {
   return value.startsWith("\\\\") || value.startsWith("//");
 }
-export function within(root: string, candidate: string): boolean {
+function within(root: string, candidate: string): boolean {
   const relative = path.relative(root, candidate);
   return (
     relative === "" ||
@@ -221,33 +221,35 @@ export function localSnapshotRevision(bundle: PinnedLocalBundle): string {
   }))}`;
 }
 
-export type LocalPathRules =
-  & Pick<UrmaConfig, "localRoots" | "allowUnc">
-  /** The user allowed every video on this computer; configured folders still win. */
-  & Readonly<{ anyFolder?: boolean }>;
+type LocalPathRules = Pick<UrmaConfig, "localRoots" | "allowUnc" | "anyLocalFolder">;
+
+/** Chosen folders always win. */
+function anyFolderAllowed(config: LocalPathRules): boolean {
+  return config.anyLocalFolder === true && config.localRoots.length === 0;
+}
 
 export async function resolveLocalPath(
   input: string,
   config: LocalPathRules,
 ): Promise<LocalIdentity> {
-  const anyFolder = config.anyFolder === true && config.localRoots.length === 0;
+  const anyFolder = anyFolderAllowed(config);
   if (config.localRoots.length === 0 && !anyFolder) {
     throw new UrmaError(
       "LOCAL_SOURCE_DISABLED",
-      "Local video sources are disabled; set URMA_LOCAL_ROOTS to one or more allowed directories and restart Urma",
+      "Local videos are turned off because URMA_LOCAL_ROOTS is empty. The user can list the folders to allow, or remove the setting, and restart Urma",
     );
   }
   if (isUnc(input) && !config.allowUnc) {
     throw new UrmaError(
       "LOCAL_PATH_OUTSIDE_ROOT",
-      `UNC/network source paths are disabled; use a local path under URMA_LOCAL_ROOTS`,
+      "UNC/network source paths are disabled; use a video on this computer",
     );
   }
   const requested = path.resolve(input);
   const canonical = await realpath(requested).catch((error) => {
     throw new UrmaError(
       "LOCAL_FILE_NOT_FOUND",
-      "Local source does not exist or cannot be resolved under the configured roots; verify the path and try again",
+      "Local source does not exist or cannot be opened; verify the full path and try again",
       { cause: error },
     );
   });
@@ -296,7 +298,7 @@ export async function resolveLocalPath(
   if (!info.isFile()) {
     throw new UrmaError(
       "LOCAL_FILE_NOT_FOUND",
-      "Local source is not a regular file; choose a video file under a configured root",
+      "Local source is not a regular file; choose a video file",
     );
   }
   const revision = `local:${
@@ -329,6 +331,11 @@ export async function resolveLocalBundle(
         throw error;
       });
     if (!exists) continue;
+    // Nobody chose this file, so a link must not lead from it to somewhere else.
+    if (
+      anyFolderAllowed(config) &&
+      !within(parsed.dir, await realpath(candidate).catch(() => parsed.root))
+    ) continue;
     caption = await resolveLocalPath(candidate, config);
     break;
   }

@@ -8,6 +8,8 @@ import { chooseDataRoot } from "./distribution/paths.js";
 export type UrmaConfig = Readonly<{
   dataDir: string;
   localRoots: readonly string[];
+  /** Any folder on this computer, because no folders were chosen. */
+  anyLocalFolder?: boolean;
   allowUnc: boolean;
   ffmpeg: string;
   ffprobe: string;
@@ -133,6 +135,8 @@ export function loadConfig(
         : environment.URMA_RUNTIME_DATA_DIR_V1 ?? runtime.root,
     ),
     localRoots: roots,
+    // Set but empty is a deliberate "none", not "no preference".
+    anyLocalFolder: environment.URMA_LOCAL_ROOTS === undefined,
     allowUnc: booleanEnv(environment.URMA_ALLOW_UNC),
     ffmpeg: runtime === undefined
       ? environment.URMA_FFMPEG ?? "ffmpeg"

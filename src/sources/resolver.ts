@@ -21,7 +21,6 @@ import {
   resolveLocalBundle,
   type PinnedLocalBundle,
 } from "./local.js";
-import type { LocalVideoAccess } from "./local-access.js";
 import type { BlobStore } from "../store/blob-store.js";
 import type { ResolvedSource } from "./types.js";
 import { parseYouTubeUrl } from "./youtube.js";
@@ -228,7 +227,6 @@ export class SourceResolver {
     readonly remoteContext: RemoteOperationContext | null = null,
     readonly remoteResolutionProvider: RemoteResolutionProvider | null = null,
     readonly blobs: BlobStore | null = null,
-    readonly localAccess: LocalVideoAccess | null = null,
   ) {}
 
   async resolve(
@@ -403,8 +401,11 @@ export class SourceResolver {
     try {
       return await inspectLocal(pinned, this.config, signal);
     } catch (error) {
-      if (!this.store.isBlobReferenced(pinned.video.relativePath)) {
-        await this.blobs?.remove(pinned.video.relativePath);
+      // Keep no copy of a file that turned out not to be a video.
+      for (const copy of [pinned.video, pinned.caption]) {
+        if (copy && !this.store.isBlobReferenced(copy.relativePath)) {
+          await this.blobs?.remove(copy.relativePath);
+        }
       }
       throw error;
     }
@@ -419,8 +420,10 @@ export class SourceResolver {
         { detail: { reason: "local-snapshot-unavailable" } },
       );
     }
-    const rules = await this.localAccess?.rules(input) ?? this.config;
-    return await pinLocalBundle(await resolveLocalBundle(input, rules), blobs);
+    return await pinLocalBundle(
+      await resolveLocalBundle(input, this.config),
+      blobs,
+    );
   }
 
   #canonicalLocator(source: StoredSource, snapshot: StoredSourceSnapshot): string {

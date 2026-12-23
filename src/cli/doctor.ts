@@ -3,7 +3,6 @@ import { access, readFile, realpath, stat } from "node:fs/promises";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { UrmaConfig } from "../config.js";
-import { readLocalAccess } from "../sources/local-access.js";
 import { Ffmpeg } from "../subprocess/ffmpeg.js";
 import { Ffprobe } from "../subprocess/ffprobe.js";
 import { redactText } from "../subprocess/redaction.js";
@@ -375,14 +374,11 @@ async function databaseCheck(config: UrmaConfig): Promise<DoctorCheck> {
 
 async function localRootsCheck(config: UrmaConfig): Promise<DoctorCheck> {
   if (config.localRoots.length === 0) {
-    const allowed = await readLocalAccess(config.dataDir);
     return success(
       "Local roots",
-      allowed.all
-        ? "all videos on this computer (allowed by the user)"
-        : allowed.folders.length > 0
-        ? `${allowed.folders.length} folder(s) allowed by the user; Urma asks before opening others`
-        : "none allowed yet; Urma asks the first time",
+      config.anyLocalFolder
+        ? "any folder on this computer (set URMA_LOCAL_ROOTS to limit it)"
+        : "turned off (URMA_LOCAL_ROOTS is empty)",
     );
   }
   try {
