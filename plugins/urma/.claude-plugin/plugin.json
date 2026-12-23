@@ -1,0 +1,13 @@
+{
+  "name": "urma",
+  "version": "0.4.0",
+  "description": "Inspect videos with captions, transcript search, and timestamped frames.",
+  "author": {
+    "name": "sajidurdev",
+    "url": "https://github.com/sajidurdev"
+  },
+  "homepage": "https://github.com/sajidurdev/urma#readme",
+  "repository": "https://github.com/sajidurdev/urma",
+  "license": "Apache-2.0",
+  "keywords": ["mcp", "video", "transcript", "captions", "yt-dlp"]
+}

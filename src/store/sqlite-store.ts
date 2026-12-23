@@ -246,58 +246,67 @@ export class SqliteStore implements UrmaStore {
 
   private constructor(databasePath: string) {
     this.#db = new DatabaseSync(databasePath);
-    this.#db.exec(
-      "PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000;",
-    );
-    const schemaMarker = this.#db
+    // Switching to WAL reports a busy database without waiting for busy_timeout
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        this.#db.exec(
+          "PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;",
+        );
+        break;
+      } catch (error) {
+        if ((error as { errcode?: unknown }).errcode !== 5 || attempt === 100) throw error;
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+      }
+    }
+    const schemaMarker = () => this.#db
       .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='schema_meta'")
       .get() as DbRow | undefined;
-    if (!schemaMarker) {
-      const existingTables = this.#all(
-        this.#db.prepare(
-          "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'",
-        ),
-      );
-      if (existingTables.length > 0) {
-        this.#db.close();
-        throw new UrmaError(
-          "INTERNAL_ERROR",
-          "Urma data directory contains an unversioned database; create a fresh data directory and reacquire evidence (existing files were not modified)",
-        );
-      }
+    if (!schemaMarker()) {
       this.#transaction(() => {
+        // Several clients can start servers at once; decide again under the write lock
+        if (schemaMarker()) return;
+        const existingTables = this.#all(
+          this.#db.prepare(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'",
+          ),
+        );
+        if (existingTables.length > 0) {
+          throw new UrmaError(
+            "INTERNAL_ERROR",
+            "Urma data directory contains an unversioned database; create a fresh data directory and reacquire evidence (existing files were not modified)",
+          );
+        }
         this.#db.exec("CREATE TABLE schema_meta (version INTEGER NOT NULL);");
         this.#db.exec(CURRENT_SCHEMA);
         this.#db
           .prepare("INSERT INTO schema_meta(version) VALUES(?)")
           .run(SCHEMA_VERSION);
       });
-    } else {
-      const schemaRows = this.#all(
-        this.#db.prepare("SELECT version FROM schema_meta"),
+    }
+    const schemaRows = this.#all(
+      this.#db.prepare("SELECT version FROM schema_meta"),
+    );
+    const schemaRow = schemaRows[0];
+    if (
+      schemaRows.length !== 1 ||
+      !schemaRow ||
+      !Number.isSafeInteger(Number(schemaRow.version))
+    ) {
+      this.#db.close();
+      throw incompatibleSchema("schema_meta has no single valid version");
+    }
+    const initialVersion = Number(schemaRow.version);
+    if (initialVersion !== SCHEMA_VERSION) {
+      this.#db.close();
+      throw new UrmaError(
+        "INTERNAL_ERROR",
+        `Urma data directory uses unsupported schema ${initialVersion}; create a fresh data directory and reacquire evidence (existing files were not modified)`,
       );
-      const schemaRow = schemaRows[0];
-      if (
-        schemaRows.length !== 1 ||
-        !schemaRow ||
-        !Number.isSafeInteger(Number(schemaRow.version))
-      ) {
-        this.#db.close();
-        throw incompatibleSchema("schema_meta has no single valid version");
-      }
-      const initialVersion = Number(schemaRow.version);
-      if (initialVersion !== SCHEMA_VERSION) {
-        this.#db.close();
-        throw new UrmaError(
-          "INTERNAL_ERROR",
-          `Urma data directory uses unsupported schema ${initialVersion}; create a fresh data directory and reacquire evidence (existing files were not modified)`,
-        );
-      }
-      const mismatch = currentSchemaMismatch(this.#db);
-      if (mismatch) {
-        this.#db.close();
-        throw incompatibleSchema(mismatch);
-      }
+    }
+    const mismatch = currentSchemaMismatch(this.#db);
+    if (mismatch) {
+      this.#db.close();
+      throw incompatibleSchema(mismatch);
     }
   }
 

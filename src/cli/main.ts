@@ -1,15 +1,15 @@
 #!/usr/bin/env node
 import { stat } from "node:fs/promises";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
 import { loadConfig } from "../config.js";
 import { normalizeError, UrmaError } from "../core/errors.js";
+import { connectClients, connectCommand } from "../distribution/connect.js";
 import { setup } from "../distribution/installer.js";
-import { chooseDataRoot } from "../distribution/paths.js";
+import { chooseDataRoot, defaultDataRoot } from "../distribution/paths.js";
 import { startStdioServer } from "../mcp/stdio.js";
 import { URMA_VERSION } from "../version.js";
 import { formatDoctorReport, runDoctor } from "./doctor.js";
-import { clientInstructions } from "./client-config.js";
+import { startFromInstallation } from "./start.js";
 
 async function main() {
   const args = process.argv.slice(2);
@@ -18,20 +18,8 @@ async function main() {
       process.env.URMA_RUNTIME_GENERATION_V1?.trim(),
   );
   if (args.length === 0) {
-    if (!hasPersistentRuntime) {
-      // `npx -y urma-mcp` is how most MCP clients and the registry start a server: hand over to the
-      // installed launcher when setup has been run. It verifies the installation before serving.
-      const launcher = path.join(chooseDataRoot(), "launcher-v1.mjs");
-      if (await stat(launcher).then((info) => info.isFile(), () => false)) {
-        await import(pathToFileURL(launcher).href);
-        return;
-      }
-      throw new UrmaError(
-        "INSTALLATION_MISSING",
-        "Urma is not set up yet; run npx -y urma-mcp@latest setup once, then restart your MCP client",
-      );
-    }
-    await startStdioServer();
+    if (hasPersistentRuntime) await startStdioServer();
+    else await startFromInstallation();
     return;
   }
   if (args.length === 1 && (args[0] === "--version" || args[0] === "-v")) {
@@ -42,6 +30,7 @@ async function main() {
     let dataRoot: string | undefined;
     let client: "generic" | undefined;
     let clientConfig: string | undefined;
+    let noRegister = false;
     for (let index = 1; index < args.length; index += 1) {
       const argument = args[index];
       if (argument === "--data-dir" && args[index + 1] !== undefined) {
@@ -50,6 +39,8 @@ async function main() {
       } else if (argument === "--client" && args[index + 1] === "generic") {
         client = "generic";
         index += 1;
+      } else if (argument === "--no-register") {
+        noRegister = true;
       } else if (argument === "--config" && args[index + 1] !== undefined) {
         clientConfig = args[index + 1];
         index += 1;
@@ -60,6 +51,9 @@ async function main() {
     if (clientConfig !== undefined && client === undefined) {
       throw new UrmaError("INVALID_SOURCE", "--config requires --client generic");
     }
+    // Connect clients on first install only: a rerun must not replace entries they have edited
+    const firstInstall = await stat(path.join(path.resolve(dataRoot ?? chooseDataRoot()), "ACTIVE.json"))
+      .then(() => false, () => true);
     const result = await setup({
       onDownload: (tool, bytes) => process.stderr.write(`downloading ${tool} (${Math.round(bytes / 1_000_000)} MB)...\n`),
       ...(dataRoot === undefined ? {} : { dataRoot }),
@@ -70,9 +64,26 @@ async function main() {
       `runtime installation: ${result.runtimeInstallation} (${result.target}, ${result.installId})\n` +
       `launcher: ${result.launcherPath}\n` +
       `node executable: ${result.nodeExecutable}\n` +
-      `host registration: ${result.hostRegistration.status} — ${result.hostRegistration.detail}\n` +
-      clientInstructions(result.nodeExecutable, result.launcherPath, path.dirname(result.launcherPath)),
+      `host registration: ${result.hostRegistration.status} — ${result.hostRegistration.detail}\n`,
     );
+    // The generic path writes only the file it was given
+    if (client === undefined) {
+      const root = path.dirname(result.launcherPath);
+      const customRoot = root === defaultDataRoot() ? undefined : root;
+      // Scripts and agents cannot answer the client picker
+      const interactive = Boolean(process.stdin.isTTY && process.stdout.isTTY);
+      const connected = !noRegister && firstInstall && interactive && await connectClients(customRoot);
+      if (!connected) {
+        process.stdout.write(`To connect an MCP client, run: ${connectCommand(customRoot)}\n`);
+      }
+      process.stdout.write(
+        `If a client cannot start npx, use this entry instead: ${JSON.stringify({
+          command: result.nodeExecutable,
+          args: [result.launcherPath],
+          env: { URMA_DATA_DIR: root },
+        })}\n`,
+      );
+    }
     return;
   }
   if (args.length === 1 && args[0] === "doctor") {
@@ -87,7 +98,7 @@ async function main() {
     process.exitCode = report.ok ? 0 : 1;
     return;
   }
-  process.stderr.write("Usage: urma [setup [--data-dir PATH] [--client generic --config PATH] | doctor | --version | -v]\n");
+  process.stderr.write("Usage: urma [setup [--data-dir PATH] [--no-register | --client generic --config PATH] | doctor | --version | -v]\n");
   process.exitCode = 2;
 }
 try {

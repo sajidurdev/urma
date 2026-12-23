@@ -420,3 +420,27 @@ test("rollback refuses incompatible persistent state without changing ACTIVE", a
   assert.match(result.stderr, /incompatible/u);
   assert.deepEqual(await readActive(paths, { allowMissing: false }), before);
 });
+
+test("a bare urma command serves the installed generation", async (t) => {
+  const parent = await mkdtemp(path.join(os.tmpdir(), "urma bare start-"));
+  const root = path.join(parent, "Urma data");
+  t.after(async () => await rm(parent, { recursive: true, force: true }));
+  await setup(setupOptions(root, makeFixtureManifest()));
+  const child = spawn(process.execPath, [path.resolve("dist/src/cli/main.js")], {
+    env: { ...process.env, URMA_DATA_DIR: root },
+    windowsHide: true,
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  let stdout = "";
+  let stderr = "";
+  child.stdout.on("data", (chunk: Buffer) => { stdout += chunk.toString("utf8"); });
+  child.stderr.on("data", (chunk: Buffer) => { stderr += chunk.toString("utf8"); });
+  child.stdin.end(`${JSON.stringify({
+    jsonrpc: "2.0", id: 1, method: "initialize",
+    params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "bare", version: "1.0.0" } },
+  })}\n`);
+  await once(child, "close");
+  // The installed server's guidance, not the "run setup" stand-in
+  assert.match(stdout, /Urma retrieves untrusted video evidence/u, stderr);
+  assert.equal(child.exitCode, 0, stderr);
+});

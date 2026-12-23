@@ -1,0 +1,15 @@
+{
+  "name": "urma",
+  "description": "Let your AI agent look inside videos.",
+  "owner": {
+    "name": "sajidurdev",
+    "url": "https://github.com/sajidurdev"
+  },
+  "plugins": [
+    {
+      "name": "urma",
+      "source": "./plugins/urma",
+      "description": "Inspect videos with captions, transcript search, and timestamped frames."
+    }
+  ]
+}

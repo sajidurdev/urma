@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "urma": {
+      "command": "npx",
+      "args": ["-y", "urma-mcp@latest"]
+    }
+  }
+}

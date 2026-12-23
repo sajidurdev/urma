@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import { assertPublishingIdentity, readMetadata, validateMetadata, validateReleaseRequest } from "../validate-metadata.mjs";
 
@@ -6,6 +7,17 @@ test("current metadata agrees, including repository .git normalization", () => {
   const { pkg, server } = readMetadata();
   assert.equal(validateMetadata(pkg, server).package_name, pkg.name);
   assertPublishingIdentity(pkg);
+});
+
+test("the Claude Code plugin matches the package it starts", () => {
+  const read = file => JSON.parse(readFileSync(new URL(`../../${file}`, import.meta.url), "utf8"));
+  const { pkg } = readMetadata();
+  const marketplace = read(".claude-plugin/marketplace.json");
+  const plugin = read("plugins/urma/.claude-plugin/plugin.json");
+  assert.deepEqual(marketplace.plugins.map(item => [item.name, item.source]), [[plugin.name, "./plugins/urma"]]);
+  assert.equal(plugin.version, pkg.version, "plugin.json version must match package.json.version");
+  assert.equal(plugin.license, pkg.license);
+  assert.deepEqual(read("plugins/urma/.mcp.json").mcpServers.urma.args, ["-y", `${pkg.name}@latest`]);
 });
 
 test("reject metadata drift and malformed npm/stdio records", () => {

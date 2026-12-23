@@ -74,6 +74,12 @@ installation separately, validates a receipt and native tools, and runs an MCP
 smoke test before activation. An installation lock and atomic selector replacement
 protect selection; updates do not overwrite running generations.
 
+On a first installation from an interactive terminal, setup can hand client
+configuration to the third-party [add-mcp](https://www.npmjs.com/package/add-mcp)
+tool, which npm downloads and runs with your user permissions. Urma pins its
+version; npm resolves its dependencies, and Urma does not verify their hashes.
+`setup --no-register` skips it.
+
 The launcher validates the selected generation, receipt, platform, Node runtime,
 and state compatibility. Native tools are checked against receipt hashes before
 first use in a process; failures do not fall back to executables on `PATH`.

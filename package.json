@@ -11,7 +11,7 @@
   "bugs": {
     "url": "https://github.com/sajidurdev/urma/issues"
   },
-  "keywords": ["mcp", "model-context-protocol", "video", "captions", "transcript", "ffmpeg", "yt-dlp"],
+  "keywords": ["mcp", "mcp-server", "model-context-protocol", "claude", "claude-code", "codex", "ai-agents", "video", "captions", "transcript", "ffmpeg", "yt-dlp"],
   "license": "Apache-2.0",
   "type": "module",
   "bin": {
