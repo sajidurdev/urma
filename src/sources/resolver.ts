@@ -391,9 +391,21 @@ export class SourceResolver {
         cacheHit: freshness === "reuse",
       };
     }
-    const source = await inspectLocal(pinned, this.config, signal);
+    const source = await this.#inspectPinned(pinned, signal);
     this.#save(source, []);
     return { source, cacheHit: false };
+  }
+
+  /** A file that turns out to be unusable must not leave its copy behind. */
+  async #inspectPinned(pinned: PinnedLocalBundle, signal?: AbortSignal): Promise<ResolvedSource> {
+    try {
+      return await inspectLocal(pinned, this.config, signal);
+    } catch (error) {
+      if (!this.store.isBlobReferenced(pinned.video.relativePath)) {
+        await this.blobs?.remove(pinned.video.relativePath);
+      }
+      throw error;
+    }
   }
 
   async #pinLocalBundle(input: string): Promise<PinnedLocalBundle> {
@@ -461,7 +473,7 @@ export class SourceResolver {
         cacheHit: false,
       };
     }
-    const source = await inspectLocal(pinned, this.config, signal);
+    const source = await this.#inspectPinned(pinned, signal);
     if (source.sourceRef !== stored.sourceRef) throw new UrmaError("SOURCE_UNAVAILABLE", "Refresh resolved a different local logical source; the old snapshot remains unchanged");
     this.#save(source, []);
     return { source, cacheHit: false };

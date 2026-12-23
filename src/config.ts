@@ -25,6 +25,7 @@ export type UrmaConfig = Readonly<{
     }>;
   }>;
   debug: boolean;
+  structuredOutput: boolean;
   limits: Readonly<{
     subprocessStdoutBytes: number;
     subprocessStderrBytes: number;
@@ -33,6 +34,7 @@ export type UrmaConfig = Readonly<{
     maxTargetedMediaBytes: number;
     maxNavigationCopyBytes: number;
     maxReusableEvidenceMediaBytes: number;
+    maxLocalCopyBytes: number;
     maxRemoteAcquisitionWallMs: number;
     maxFrameSchedulePageTargets: number;
     maxFrameScheduleTargets: number;
@@ -143,6 +145,8 @@ export function loadConfig(
       : path.resolve(environment.URMA_RUNTIME_YTDLP_V1 as string),
     ...(runtime === undefined ? {} : { runtime }),
     debug: booleanEnv(environment.URMA_DEBUG),
+    // Typed results for programs. Agents read the default text, which every client shows with images.
+    structuredOutput: booleanEnv(environment.URMA_STRUCTURED_OUTPUT),
     limits: {
       subprocessStdoutBytes: 32 * 1024 * 1024,
       subprocessStderrBytes: 2 * 1024 * 1024,
@@ -157,6 +161,11 @@ export function loadConfig(
         environment,
         "URMA_MAX_NAVIGATION_COPY_BYTES",
         256 * 1024 * 1024,
+      ),
+      maxLocalCopyBytes: positiveIntegerEnv(
+        environment,
+        "URMA_MAX_LOCAL_COPY_BYTES",
+        10 * 1024 * 1024 * 1024,
       ),
       maxReusableEvidenceMediaBytes: positiveIntegerEnv(
         environment,

@@ -1,4 +1,5 @@
 import { copyFile, mkdir, readdir, realpath, stat } from "node:fs/promises";
+import { isMovingPicture, primaryVideoStream } from "../core/video-stream.js";
 import path from "node:path";
 import type { UrmaConfig } from "../config.js";
 import {
@@ -411,7 +412,7 @@ async function firstDecodedRgbFrameSha256(
       "-i",
       mediaInput.input,
       "-map",
-      "0:v:0",
+      "0:V:0",
       "-frames:v",
       "1",
       "-vf",
@@ -1220,9 +1221,7 @@ export class MediaAcquirer {
           const streams = Array.isArray(sectionProbe.streams)
             ? sectionProbe.streams as Array<Record<string, unknown>>
             : [];
-          const sectionVideoStream = streams.find((item) =>
-            item.codec_type === "video"
-          );
+          const sectionVideoStream = primaryVideoStream(streams);
           const sectionFormat = typeof sectionProbe.format === "object" &&
               sectionProbe.format !== null
             ? sectionProbe.format as Record<string, unknown>
@@ -1232,6 +1231,7 @@ export class MediaAcquirer {
             : parseVideoStreamCoverage(
               sectionVideoStream,
               sectionFormat.start_time,
+              sectionFormat.duration,
             );
           if (
             sectionVideoStream === undefined ||
@@ -1645,7 +1645,7 @@ export class MediaAcquirer {
         const streams = Array.isArray(probe.streams)
           ? (probe.streams as Array<Record<string, unknown>>)
           : [];
-        const videoStream = streams.find((item) => item.codec_type === "video");
+        const videoStream = primaryVideoStream(streams);
         if (!videoStream) {
           throw targetedDerivativeUnavailable(
             `Batched bounded section [${requirement.startMs},${requirement.endMs}) has no video stream; the bounded target is unavailable`,
@@ -1658,6 +1658,7 @@ export class MediaAcquirer {
         const coverage = parseVideoStreamCoverage(
           videoStream,
           format.start_time,
+          format.duration,
         );
         if (!coverage) {
           throw targetedDerivativeUnavailable(
@@ -1824,7 +1825,7 @@ export class MediaAcquirer {
       const sourceStreams = Array.isArray(sourceProbe.streams)
         ? sourceProbe.streams as Array<Record<string, unknown>>
         : [];
-      const sourceVideo = sourceStreams.find((item) => item.codec_type === "video");
+      const sourceVideo = primaryVideoStream(sourceStreams);
       if (sourceVideo === undefined) {
         report("unavailable", "source-video-timing-unavailable");
         return null;
@@ -1836,6 +1837,7 @@ export class MediaAcquirer {
       const sourceCoverage = parseVideoStreamCoverage(
         sourceVideo,
         sourceFormat.start_time,
+        sourceFormat.duration,
       );
       if (sourceCoverage === null) {
         report("unavailable", "source-video-timing-unavailable");
@@ -2204,9 +2206,7 @@ export class MediaAcquirer {
                     const streams = Array.isArray(probe.streams)
                       ? (probe.streams as Array<Record<string, unknown>>)
                       : [];
-                    const videoStream = streams.find(
-                      (item) => item.codec_type === "video",
-                    );
+                    const videoStream = streams.find(isMovingPicture);
                     if (!videoStream) {
                       if (spec.kind === "media_section") {
                         throw targetedDerivativeUnavailable(
@@ -2227,7 +2227,7 @@ export class MediaAcquirer {
                       spec.kind === "media_section" ||
                       spec.kind === "evidence_media";
                     const coverage = requiresExactTiming
-                      ? parseVideoStreamCoverage(videoStream, format.start_time)
+                      ? parseVideoStreamCoverage(videoStream, format.start_time, format.duration)
                       : null;
                     if (coverage === null && requiresExactTiming) {
                       if (spec.kind === "media_section") {

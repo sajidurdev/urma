@@ -26,20 +26,31 @@ import {
   withRemoteAcquisitionDirectory,
 } from "./remote-budget.js";
 
+const ENTITIES: Readonly<Record<string, string>> = {
+  amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: " ", lrm: "", rlm: "",
+};
+
+/** One pass, so "&amp;lt;" stays the literal text "&lt;". */
+function decodeEntities(value: string): string {
+  return value.replace(/&(#x[0-9a-f]{1,6}|#\d{1,7}|[a-z]{2,4});/gi, (whole, name: string) => {
+    if (name[0] !== "#") return ENTITIES[name.toLowerCase()] ?? whole;
+    const code = name[1] === "x" || name[1] === "X" ? Number.parseInt(name.slice(2), 16) : Number(name.slice(1));
+    return code > 0 && code <= 0x10ffff && (code < 0xd800 || code > 0xdfff) ? String.fromCodePoint(code) : whole;
+  });
+}
+
 function cleanText(value: string): string {
-  return value
-    .replace(/<\/?(?:c(?:\.[^>]*)?|v(?:\s[^>]*)?|i|b|u|ruby|rt)>/gi, "")
-    .replace(/<\d{1,2}:\d{2}(?::\d{2})?\.\d{3}>/g, "")
-    .replace(/&nbsp;/g, " ")
-    .replace(/&amp;/g, "&")
-    .replace(/&lt;/g, "<")
-    .replace(/&gt;/g, ">")
-    .replace(/[ \t]+/g, " ")
+  return decodeEntities(value
+    // WebVTT spans, SubRip <font>, and the {\an8}-style overrides many SubRip files carry.
+    .replace(/<\/?(?:c|v|i|b|u|s|ruby|rt|lang|font)(?:[.\s][^<>]*)?>/gi, "")
+    .replace(/\{\\[^{}]*\}/g, "")
+    .replace(/<\d{1,2}:\d{2}(?::\d{2})?\.\d{3}>/g, ""))
+    .replace(/[ \t\u00a0]+/g, " ")
     .replace(/\s*\n\s*/g, " ")
     .trim();
 }
 function timeMs(value: string): number {
-  const pieces = value.split(":").map(Number);
+  const pieces = value.replace(",", ".").split(":").map(Number);
   return Math.round(
     pieces.reduce((total, piece) => total * 60 + piece, 0) * 1000,
   );
@@ -78,41 +89,97 @@ export function parseJson3Captions(
   }
   return output;
 }
+/**
+ * UTF-16 is announced by a byte-order mark. A file that is mostly not UTF-8 is in some older
+ * encoding that cannot be told apart from the bytes, so ask for UTF-8 instead of guessing one.
+ */
+export function decodeCaptionBytes(bytes: Buffer): string {
+  if (bytes[0] === 0xff && bytes[1] === 0xfe) return new TextDecoder("utf-16le").decode(bytes);
+  if (bytes[0] === 0xfe && bytes[1] === 0xff) return new TextDecoder("utf-16be").decode(bytes);
+  const text = bytes.toString("utf8");
+  const invalid = text.match(/\uFFFD/g)?.length ?? 0;
+  if (invalid > 0 && invalid > (text.match(/[^\x00-\x7F\uFFFD]/gu)?.length ?? 0)) {
+    throw new UrmaError(
+      "CAPTIONS_UNAVAILABLE",
+      "This subtitle file is not UTF-8 or UTF-16; save it as UTF-8 and inspect the video again",
+    );
+  }
+  return text;
+}
+type CaptionCue = Readonly<{ startMs: number; endMs: number; lines: readonly string[] }>;
+
+/** Stored with each track; a change here re-reads cached caption files. */
+export const TRANSCRIPT_PARSER = "transcript-parser-v2";
+const ROLL_GAP_MS = 1_000;
+
+function carriedLineCount(previous: CaptionCue, cue: CaptionCue): number {
+  if (cue.startMs - previous.endMs > ROLL_GAP_MS) return 0;
+  for (let count = Math.min(previous.lines.length, cue.lines.length); count > 0; count -= 1) {
+    const tail = previous.lines.slice(-count);
+    if (tail.every((line, index) => line === cue.lines[index])) return count;
+  }
+  return 0;
+}
+
+/**
+ * Rolling captions (YouTube automatic captions, broadcast roll-up) repeat the
+ * previous cue's last lines at the top of the next one. Only a track that rolls
+ * throughout is rewritten, so a repeated lyric or reply elsewhere is kept.
+ */
+function withoutRolledLines(cues: readonly CaptionCue[]): readonly CaptionCue[] {
+  const carried = cues.map((cue, index) => index === 0 ? 0 : carriedLineCount(cues[index - 1]!, cue));
+  const repeating = carried.filter((count) => count > 0).length;
+  const scrolling = carried.filter((count, index) => count > 0 && cues[index]!.lines.length > count).length;
+  if (scrolling < 2 || repeating * 2 < cues.length - 1) return cues;
+  return cues
+    .map((cue, index) => ({ ...cue, lines: cue.lines.slice(carried[index]) }))
+    .filter((cue) => cue.lines.length > 0);
+}
+
 export function parseVttCaptions(
   value: string,
   trackId: string,
 ): Omit<StoredSegment, "id">[] {
   const blocks = value
     .replace(/^\uFEFF/, "")
-    .replace(/\r\n/g, "\n")
+    .replace(/\r\n?/g, "\n")
     .split(/\n{2,}/);
-  const output: Omit<StoredSegment, "id">[] = [];
+  const cues: CaptionCue[] = [];
+  // Lenient about hour digits, the decimal mark and its length, as players are.
   const timing =
-    /(?<start>(?:\d{1,2}:)?\d{2}:\d{2}\.\d{3})\s+-->\s+(?<end>(?:\d{1,2}:)?\d{2}:\d{2}\.\d{3})/;
+    /^\s*(?<start>(?:\d{1,3}:)?\d{1,2}:\d{2}[.,]\d{1,3})\s+-->\s+(?<end>(?:\d{1,3}:)?\d{1,2}:\d{2}[.,]\d{1,3})/;
   for (const block of blocks) {
     const lines = block.split("\n");
-    const index = lines.findIndex((line) => timing.test(line));
-    const match = index < 0 ? null : lines[index]!.match(timing);
-    const text = cleanText(lines.slice(index + 1).join("\n"));
-    if (!match?.groups || !text) continue;
-    output.push({
-      trackId,
-      startMs: timeMs(match.groups.start!),
-      endMs: timeMs(match.groups.end!),
-      text,
-      ordinal: output.length,
-    });
+    // A timing line starts a new cue even without the blank line before it.
+    const starts = lines.flatMap((line, index) => timing.test(line) ? [index] : []);
+    for (const [position, index] of starts.entries()) {
+      const match = lines[index]!.match(timing);
+      const body = lines.slice(index + 1, starts[position + 1]);
+      // With no blank line between cues, the next SubRip counter is not part of this one.
+      if (starts[position + 1] !== undefined && /^\s*\d+\s*$/u.test(body.at(-1) ?? "")) body.pop();
+      const text = body.map(cleanText).filter(Boolean);
+      if (!match?.groups || text.length === 0) continue;
+      cues.push({
+        startMs: timeMs(match.groups.start!),
+        endMs: timeMs(match.groups.end!),
+        lines: text,
+      });
+    }
   }
-  return output;
+  // Reading and neighbouring-cue search go by position, so keep cues in time order.
+  return [...withoutRolledLines(cues)].sort((left, right) => left.startMs - right.startMs).map((cue, ordinal) => ({
+    trackId,
+    startMs: cue.startMs,
+    endMs: cue.endMs,
+    text: cue.lines.join(" "),
+    ordinal,
+  }));
 }
 export function parseSrtCaptions(
   value: string,
   trackId: string,
 ): Omit<StoredSegment, "id">[] {
-  return parseVttCaptions(
-    value.replace(/(\d{2}:\d{2}:\d{2}),(\d{3})/g, "$1.$2"),
-    trackId,
-  );
+  return parseVttCaptions(value, trackId);
 }
 
 export function chooseTrack(
@@ -262,7 +329,7 @@ export class TranscriptAcquirer {
         let legacyBytes: Buffer | undefined;
         let valid = false;
         try {
-          if (storedPin === undefined) {
+          if (storedPin === undefined || cached.metadata.parser !== TRANSCRIPT_PARSER) {
             legacyBytes = await this.blobs.read(artifact.artifactId, artifact.blobPath, this.config.limits.resourceBytes);
           } else {
             await this.blobs.verify(artifact.artifactId, artifact.blobPath);
@@ -279,12 +346,18 @@ export class TranscriptAcquirer {
             if (extension === null) throw captionSnapshotConflict(selected.trackRef, "caption-format-invalid");
             let parsed: ReturnType<typeof parseCaptions>;
             try {
-              parsed = parseCaptions(legacyBytes.toString("utf8"), extension, trackId);
+              parsed = parseCaptions(decodeCaptionBytes(legacyBytes), extension, trackId);
             } catch (error) {
               throw captionSnapshotConflict(selected.trackRef, "caption-cache-invalid", error);
             }
             this.store.putTranscript({
-              ...cached, metadata: { ...cached.metadata, captionArtifactId: artifact.artifactId },
+              ...cached,
+              metadata: {
+                ...cached.metadata,
+                parser: TRANSCRIPT_PARSER,
+                segmentCount: parsed.length,
+                captionArtifactId: artifact.artifactId,
+              },
             }, parsed);
           }
           const acquisition = startAcquisition(this.store, {
@@ -307,7 +380,10 @@ export class TranscriptAcquirer {
             },
           });
           return {
-            track: cached,
+            track: legacyBytes === undefined
+              ? cached
+              : this.store.listTranscriptTracks(source.sourceRef, source.revision)
+                .find((track) => track.id === trackId)!,
             segments: this.store.listTranscriptSegments(cached.id),
             artifact,
             cacheHit: true,
@@ -370,7 +446,7 @@ export class TranscriptAcquirer {
           snapshot.caption.blobPath,
           this.config.limits.resourceBytes,
         );
-        body = bytes.toString("utf8");
+        body = decodeCaptionBytes(bytes);
         extension = snapshot.caption.extension ??
           `.${selected.formats[0] ?? "vtt"}`.toLowerCase();
       } else {
@@ -437,7 +513,7 @@ export class TranscriptAcquirer {
           },
         );
         bytes = downloaded.bytes;
-        body = bytes.toString("utf8");
+        body = decodeCaptionBytes(bytes);
         extension = downloaded.extension;
       }
       if (expectedId !== undefined && artifactIdFromSha256(sha256(bytes)) !== expectedId) {
@@ -474,7 +550,7 @@ export class TranscriptAcquirer {
         providerTrackId: selected.providerTrackId,
         acquiredAt,
         metadata: {
-          parser: "transcript-parser",
+          parser: TRANSCRIPT_PARSER,
           segmentCount: parsed.length,
           trackRef: selected.trackRef,
           displayName: selected.displayName,

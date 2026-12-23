@@ -42,7 +42,7 @@ async function fixture(t: test.TestContext, offset = 0, rotation = 0, sar = "1/1
   const video = path.join(directory, "fixture.mp4");
   await runChecked("ffmpeg", ["-v", "error", "-display_rotation:v:0", String(rotation), "-i", base,
     "-c", "copy", "-output_ts_offset", String(offset), "-y", video], { timeoutMs: 30_000 });
-  const config = loadConfig({ URMA_DATA_DIR: path.join(directory, "data"), URMA_LOCAL_ROOTS: directory });
+  const config = loadConfig({ URMA_STRUCTURED_OUTPUT: "1", URMA_DATA_DIR: path.join(directory, "data"), URMA_LOCAL_ROOTS: directory });
   const app = await openUrma(config);
   const server = buildMcpServer(app.evidence, app.store, app.blobs, app.config);
   const client = new Client({ name: "visual-discovery-test", version: "1" });

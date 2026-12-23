@@ -442,6 +442,8 @@ function hermeticEnvironment(dataRoot, localRoot, xdgHome) {
   const environment = { ...process.env, PATH: "" };
   clearRuntimeMarkers(environment);
   environment.URMA_LOCAL_ROOTS = localRoot;
+  // This check reads typed results.
+  environment.URMA_STRUCTURED_OUTPUT = "1";
   environment.URMA_FFMPEG = "system-ffmpeg-must-not-be-used";
   environment.URMA_FFPROBE = "system-ffprobe-must-not-be-used";
   environment.URMA_YTDLP = "system-yt-dlp-must-not-be-used";

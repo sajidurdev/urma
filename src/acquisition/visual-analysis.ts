@@ -1,4 +1,5 @@
 import { setImmediate } from "node:timers/promises";
+import { primaryVideoStream } from "../core/video-stream.js";
 import type { UrmaConfig } from "../config.js";
 import { UrmaError } from "../core/errors.js";
 import { analysisDimensions, analyzeVisualDelta, isConservativeVisualMatch, VISUAL_DELTA_VERSION, type AnalysisDimensions } from "../core/visual-delta.js";
@@ -26,7 +27,7 @@ type GroupMember = Readonly<{
 
 export function probedAnalysisDimensions(probe: Record<string, unknown>): AnalysisDimensions {
   const streams = Array.isArray(probe.streams) ? probe.streams as Record<string, unknown>[] : [];
-  const stream = streams.find((item) => item.codec_type === "video");
+  const stream = primaryVideoStream(streams);
   if (!stream || typeof stream.width !== "number" || typeof stream.height !== "number") {
     throw new UrmaError("MEDIA_INVALID", "Visual analysis requires a video stream with valid display geometry");
   }
@@ -77,7 +78,7 @@ export class VisualAnalyzer {
     const file = this.blobs.pathForHash(frame.artifact.sha256);
     const probe = await new Ffprobe(this.config).inspect(file, budget.signal);
     const dimensions = probedAnalysisDimensions(probe);
-    const stream = (probe.streams as Record<string, unknown>[]).find((item) => item.codec_type === "video")!;
+    const stream = primaryVideoStream(probe.streams as Record<string, unknown>[])!;
     const sar = stream.sample_aspect_ratio;
     const nativeGrid = stream.width === dimensions.width && stream.height === dimensions.height &&
       (sar === undefined || sar === "N/A" || sar === "0:1" || sar === "1:1") &&

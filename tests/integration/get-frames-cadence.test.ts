@@ -107,6 +107,7 @@ test("fixed cadence preserves canonical exact frames, panel mapping, and honest 
   );
   const app = await openUrma(
     loadConfig({
+    URMA_STRUCTURED_OUTPUT: "1",
       URMA_DATA_DIR: path.join(directory, "data"),
       URMA_LOCAL_ROOTS: directory,
     }),

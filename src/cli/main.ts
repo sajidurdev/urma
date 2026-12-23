@@ -1,10 +1,15 @@
 #!/usr/bin/env node
+import { stat } from "node:fs/promises";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { loadConfig } from "../config.js";
 import { normalizeError, UrmaError } from "../core/errors.js";
 import { setup } from "../distribution/installer.js";
+import { chooseDataRoot } from "../distribution/paths.js";
 import { startStdioServer } from "../mcp/stdio.js";
 import { URMA_VERSION } from "../version.js";
 import { formatDoctorReport, runDoctor } from "./doctor.js";
+import { clientInstructions } from "./client-config.js";
 
 async function main() {
   const args = process.argv.slice(2);
@@ -14,9 +19,16 @@ async function main() {
   );
   if (args.length === 0) {
     if (!hasPersistentRuntime) {
+      // `npx -y urma-mcp` is how most MCP clients and the registry start a server: hand over to the
+      // installed launcher when setup has been run. It verifies the installation before serving.
+      const launcher = path.join(chooseDataRoot(), "launcher-v1.mjs");
+      if (await stat(launcher).then((info) => info.isFile(), () => false)) {
+        await import(pathToFileURL(launcher).href);
+        return;
+      }
       throw new UrmaError(
         "INSTALLATION_MISSING",
-        "No persisted Urma generation is selected; run npx -y urma-mcp@latest setup, then configure your MCP host with the absolute Node executable and launcher-v1.mjs",
+        "Urma is not set up yet; run npx -y urma-mcp@latest setup once, then restart your MCP client",
       );
     }
     await startStdioServer();
@@ -49,6 +61,7 @@ async function main() {
       throw new UrmaError("INVALID_SOURCE", "--config requires --client generic");
     }
     const result = await setup({
+      onDownload: (tool, bytes) => process.stderr.write(`downloading ${tool} (${Math.round(bytes / 1_000_000)} MB)...\n`),
       ...(dataRoot === undefined ? {} : { dataRoot }),
       ...(client === undefined ? {} : { client }),
       ...(clientConfig === undefined ? {} : { clientConfig }),
@@ -57,7 +70,8 @@ async function main() {
       `runtime installation: ${result.runtimeInstallation} (${result.target}, ${result.installId})\n` +
       `launcher: ${result.launcherPath}\n` +
       `node executable: ${result.nodeExecutable}\n` +
-      `host registration: ${result.hostRegistration.status} — ${result.hostRegistration.detail}\n`,
+      `host registration: ${result.hostRegistration.status} — ${result.hostRegistration.detail}\n` +
+      clientInstructions(result.nodeExecutable, result.launcherPath, path.dirname(result.launcherPath)),
     );
     return;
   }

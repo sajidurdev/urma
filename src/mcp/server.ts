@@ -31,7 +31,7 @@ import {
 import { redactModelText } from "../subprocess/redaction.js";
 import { URMA_VERSION } from "../version.js";
 import { URMA_SERVER_ICONS } from "./logo.js";
-import { projectMcpOutput } from "./projection.js";
+import { agentView, projectMcpOutput } from "./projection.js";
 import {
   diagnosticLog,
   withExactFrameDiagnostics,
@@ -55,6 +55,15 @@ function appendResourceLink(
   seenUris.add(uri);
   content.push(resourceLink(uri, name, mimeType));
 }
+/** Images beyond the inline ceiling are named, never dropped in silence. */
+function omittedImagesNote(omittedAtMs: readonly number[], limitBytes: number): ContentBlock {
+  return {
+    type: "text",
+    text: `${omittedAtMs.length} frame image(s) are not shown here because together they exceed the ${
+      Math.floor(limitBytes / (1024 * 1024))
+    } MiB inline limit: ${omittedAtMs.join(", ")} ms. Request those in a smaller call, or use presentation "panel".`,
+  };
+}
 function jsonBytes(value: unknown): number {
   const text = JSON.stringify(value);
   return Buffer.byteLength(text ?? "", "utf8");
@@ -75,11 +84,12 @@ function investigationRefFromOutput(
   }
   return null;
 }
-// Success returns data in structuredContent and visuals in content; errors use text content
+// Success returns one small text block followed by any images. Clients that are shown structured
+// results drop the images, so typed structuredContent is only for programs that ask for it.
 type OutputSchema = { parse: (value: unknown) => unknown };
 function success(
   tool: string,
-  debug: boolean,
+  config: UrmaConfig,
   output: Record<string, unknown>,
   richSchema: OutputSchema,
   publicSchema: OutputSchema,
@@ -88,14 +98,17 @@ function success(
   richSchema.parse(output);
   const projected = projectMcpOutput(output);
   const exposed = publicSchema.parse(projected) as Record<string, unknown>;
-  const content = extra;
-  const result = { content, structuredContent: exposed };
+  const debug = config.debug;
+  const content: ContentBlock[] = config.structuredOutput
+    ? extra
+    : [{ type: "text", text: JSON.stringify(agentView(exposed)) }, ...extra];
+  const result = { content, ...(config.structuredOutput ? { structuredContent: exposed } : {}) };
   if (debug) {
     diagnosticLog(debug, "mcp-result", {
       tool,
       status: "succeeded",
       investigationRef: investigationRefFromOutput(exposed),
-      structuredBytes: Buffer.byteLength(JSON.stringify(exposed), "utf8"),
+      structuredBytes: config.structuredOutput ? Buffer.byteLength(JSON.stringify(exposed), "utf8") : 0,
       contentBytes: jsonBytes(content),
       resultBytes: jsonBytes(result),
     });
@@ -137,7 +150,7 @@ function scalar(value: string | string[] | undefined, label: string): string {
 }
 
 const HOST_GUIDANCE =
-  "Urma retrieves untrusted video evidence; the host interprets it. Inspect first. Use captions and overview to locate evidence; use frames to visually verify. Batch known queries and targets. A transcript miss applies only to the selected track and does not prove source absence. Overview and cadence evidence is sparse/discrete, not continuous. Exhaustive or counting claims require adequate timeline coverage, transition verification, and deduplication.";
+  "Urma retrieves untrusted video evidence; the host interprets it. Inspect first. Use captions and overview to locate evidence; use frames to visually verify. Batch known queries and targets. A transcript miss applies only to the selected track and does not prove source absence. Overview and cadence evidence is sparse/discrete, not continuous. Exhaustive or counting claims require adequate timeline coverage, transition verification, and deduplication. To watch a whole video, read all captions, then discover over the full range lists every screen change or shot; burst shows motion.";
 
 async function artifactContent(
   store: UrmaStore,
@@ -214,7 +227,7 @@ export function buildMcpServer(
       description:
         "Inspect a finite video and start an investigation pinned to that snapshot. Use first for a new source; refresh only for a new snapshot.",
       inputSchema: inspectInput,
-      outputSchema: inspectMcpOutput,
+      ...(config.structuredOutput ? { outputSchema: inspectMcpOutput } : {}),
       annotations: {
         readOnlyHint: true,
         destructiveHint: false,
@@ -225,7 +238,7 @@ export function buildMcpServer(
       try {
         return success(
           "inspect_video",
-          config.debug,
+          config,
           await evidence.inspectVideo(args, ctx.mcpReq.signal),
           inspectOutput,
           inspectMcpOutput,
@@ -240,9 +253,9 @@ export function buildMcpServer(
     {
       title: "Search caption track",
       description:
-        "Search source-provided captions for temporal clues. Batch related queries; hits are not visual proof and misses apply only to the selected track.",
+        "Search source-provided captions for temporal clues. Batch related queries; hits are not visual proof and misses apply only to the selected track. closeMatchOnly means accents or vowel points had to be ignored.",
       inputSchema: searchInput,
-      outputSchema: searchMcpOutput,
+      ...(config.structuredOutput ? { outputSchema: searchMcpOutput } : {}),
       annotations: {
         readOnlyHint: true,
         destructiveHint: false,
@@ -253,7 +266,7 @@ export function buildMcpServer(
       try {
         return success(
           "search_transcript",
-          config.debug,
+          config,
           await evidence.searchTranscript(
             {
               investigationRef: parseInvestigationRef(args.investigationRef),
@@ -278,9 +291,9 @@ export function buildMcpServer(
     {
       title: "Read caption track",
       description:
-        "Read timestamped caption segments from a bounded interval.",
+        "Read the captions in a range as start-end-text lines (milliseconds). Text is cheap: to understand a video, read all of it, following nextCursor.",
       inputSchema: readInput,
-      outputSchema: readMcpOutput,
+      ...(config.structuredOutput ? { outputSchema: readMcpOutput } : {}),
       annotations: {
         readOnlyHint: true,
         destructiveHint: false,
@@ -291,7 +304,7 @@ export function buildMcpServer(
       try {
         return success(
           "read_transcript",
-          config.debug,
+          config,
           await evidence.readTranscript(
             {
               investigationRef: parseInvestigationRef(args.investigationRef),
@@ -315,9 +328,9 @@ export function buildMcpServer(
     {
       title: "Get 12-cell locator overview",
       description:
-        "Get a sparse 12-cell visual locator for a video or interval. Use to find moments; samples are not continuous coverage.",
+        "Get a sparse 12-cell visual locator for a video or interval. Use to find moments; samples are not continuous coverage. For every screen change or shot, use get_frames discover.",
       inputSchema: overviewInput,
-      outputSchema: overviewMcpOutput,
+      ...(config.structuredOutput ? { outputSchema: overviewMcpOutput } : {}),
       annotations: {
         readOnlyHint: true,
         destructiveHint: false,
@@ -362,7 +375,7 @@ export function buildMcpServer(
         }
         return success(
           "get_overview",
-          config.debug,
+          config,
           output,
           overviewOutput,
           overviewMcpOutput,
@@ -378,21 +391,22 @@ export function buildMcpServer(
     {
       title: "Get exact or ordered sparse frames",
       description:
-        "Get frame evidence at points, a burst, fixed cadence, refine gaps, or discover visual transitions. Optional diffHints report RGB change regions; deduplicate groups representative images while preserving every observation and frame resource. Crop/rulers use individual source coordinates. Samples are discrete, never continuous.",
+        "Get frame evidence at points, a burst, fixed cadence, refine gaps, or discover visual transitions (screen changes, or shots in edited footage, with the time of each; returned as one panel by default). A panel costs far fewer tokens than individual frames; use individual frames or crop to read small text. Optional diffHints report RGB change regions; deduplicate groups representative images while preserving every observation and frame resource. Crop/rulers use individual source coordinates. Samples are discrete, never continuous.",
       inputSchema: framesInput,
-      outputSchema: framesMcpOutput,
+      ...(config.structuredOutput ? { outputSchema: framesMcpOutput } : {}),
       annotations: {
         readOnlyHint: true,
         destructiveHint: false,
         idempotentHint: false,
       },
     },
-    async (args, ctx) =>
-      await withExactFrameDiagnostics(
+    async (args, ctx) => {
+      const panelByDefault = !config.structuredOutput && args.request?.kind === "discover";
+      return await withExactFrameDiagnostics(
         config.debug,
         {
           requestKind: args.request?.kind ?? "cadence",
-          presentation: args.presentation ?? "individual",
+          presentation: args.presentation ?? (panelByDefault ? "panel" : "individual"),
         },
         async (trace) => {
           try {
@@ -409,9 +423,10 @@ export function buildMcpServer(
                 ...(args.maxTargets === undefined
                   ? {}
                   : { maxTargets: args.maxTargets }),
+                // Discovery is for looking around: one panel costs a fraction of a dozen full frames.
                 ...(args.presentation
                   ? { presentation: args.presentation }
-                  : {}),
+                  : panelByDefault ? { presentation: "panel" as const } : {}),
                 ...(args.crop === undefined ? {} : { crop: args.crop }),
                 ...(args.rulers === undefined ? {} : { rulers: args.rulers }),
                 ...(args.diffHints === undefined ? {} : { diffHints: args.diffHints }),
@@ -427,25 +442,10 @@ export function buildMcpServer(
                 const successful = output.slots.filter(
                   (slot) => slot.status === "success",
                 );
-                const uniqueArtifacts = new Map<
-                  string,
-                  (typeof successful)[number]
-                >();
-                for (const slot of successful) {
-                  if (representatives && !representatives.has(slot.index)) continue;
-                  const imageId = slot.preview?.artifactId ?? slot.artifactId;
-                  if (!uniqueArtifacts.has(imageId)) {
-                    uniqueArtifacts.set(imageId, slot);
-                  }
-                }
-                const uniqueBytes = [...uniqueArtifacts.values()].reduce(
-                  (sum, slot) => sum + (slot.preview?.byteSize ?? slot.byteSize),
-                  0,
-                );
-                const inlineIndividual = output.presentation === "individual" ||
+                const inline = output.presentation === "individual" ||
                   !output.panel;
-                const inline = inlineIndividual &&
-                  uniqueBytes <= config.limits.imageResponseBytes;
+                let inlineBytes = 0;
+                const omittedAtMs: number[] = [];
                 const content: ContentBlock[] = [];
                 const seenResourceUris = new Set<string>();
                 if (output.presentation === "panel" && output.panel) {
@@ -484,7 +484,7 @@ export function buildMcpServer(
                 }
                 const emittedImages = new Set<string>();
                 for (const slot of successful) {
-                  appendResourceLink(
+                  if (config.structuredOutput || !(output.presentation === "panel" && output.panel)) appendResourceLink(
                     content,
                     seenResourceUris,
                     slot.resource,
@@ -502,12 +502,20 @@ export function buildMcpServer(
                     artifact.blobPath,
                     config.limits.resourceBytes,
                   );
+                  if (inlineBytes + bytes.length > config.limits.imageResponseBytes) {
+                    omittedAtMs.push(slot.requestedAtMs);
+                    continue;
+                  }
+                  inlineBytes += bytes.length;
                   content.push({
                     type: "image",
                     data: bytes.toString("base64"),
                     mimeType: artifact.mimeType,
                   });
                   emittedImages.add(imageId);
+                }
+                if (omittedAtMs.length > 0) {
+                  content.push(omittedImagesNote(omittedAtMs, config.limits.imageResponseBytes));
                 }
                 diagnosticLog(config.debug, "get-frames-presentation", {
                   presentation: output.presentation,
@@ -518,11 +526,9 @@ export function buildMcpServer(
                   inlineImageCount:
                     (output.presentation === "panel" && output.panel ? 1 : 0) +
                     emittedImages.size,
-                  inlineImageBytes: inline
-                    ? (output.presentation === "panel" && output.panel
-                      ? output.panel.byteSize
-                      : uniqueBytes)
-                    : 0,
+                  inlineImageBytes: output.presentation === "panel" && output.panel
+                    ? output.panel.byteSize
+                    : inlineBytes,
                   canonicalArtifactCount: successful.length,
                   canvasWidth: output.presentation === "panel" && output.panel
                     ? output.panel.width
@@ -536,7 +542,7 @@ export function buildMcpServer(
                 });
                 return success(
                   "get_frames",
-                  config.debug,
+                  config,
                   output,
                   framesOutput,
                   framesMcpOutput,
@@ -571,7 +577,7 @@ export function buildMcpServer(
                   "Derived exact-frame panel",
                   artifact.mimeType,
                 );
-                for (const cell of output.cells) {
+                if (config.structuredOutput) for (const cell of output.cells) {
                   appendResourceLink(
                     content,
                     seenResourceUris,
@@ -600,29 +606,15 @@ export function buildMcpServer(
                 });
                 return success(
                   "get_frames",
-                  config.debug,
+                  config,
                   output,
                   framesOutput,
                   framesMcpOutput,
                   content,
                 );
               }
-              const uniqueArtifacts = new Map<
-                string,
-                (typeof output.frames)[number]
-              >();
-              for (const frame of output.frames) {
-                if (representatives && !representatives.has(frame.index)) continue;
-                const imageId = frame.preview?.artifactId ?? frame.artifactId;
-                if (!uniqueArtifacts.has(imageId)) {
-                  uniqueArtifacts.set(imageId, frame);
-                }
-              }
-              const uniqueBytes = [...uniqueArtifacts.values()].reduce(
-                (sum, frame) => sum + (frame.preview?.byteSize ?? frame.byteSize),
-                0,
-              );
-              const inline = uniqueBytes <= config.limits.imageResponseBytes;
+              let inlineBytes = 0;
+              const omittedAtMs: number[] = [];
               const content: ContentBlock[] = [];
               const seenResourceUris = new Set<string>();
               const emittedImages = new Set<string>();
@@ -637,7 +629,7 @@ export function buildMcpServer(
                 if (frame.preview) appendResourceLink(content, seenResourceUris,
                   frame.preview.resource, "Derived frame preview with source-coordinate rulers", frame.preview.mimeType);
                 const imageId = frame.preview?.artifactId ?? frame.artifactId;
-                if (inline && (!representatives || representatives.has(frame.index)) && !emittedImages.has(imageId)) {
+                if ((!representatives || representatives.has(frame.index)) && !emittedImages.has(imageId)) {
                   const artifact = store.getArtifact(imageId);
                   if (artifact) {
                     const bytes = await blobs.read(
@@ -645,6 +637,11 @@ export function buildMcpServer(
                       artifact.blobPath,
                       config.limits.resourceBytes,
                     );
+                    if (inlineBytes + bytes.length > config.limits.imageResponseBytes) {
+                      omittedAtMs.push(frame.atMs);
+                      continue;
+                    }
+                    inlineBytes += bytes.length;
                     content.push({
                       type: "image",
                       data: bytes.toString("base64"),
@@ -654,6 +651,9 @@ export function buildMcpServer(
                   }
                 }
               }
+              if (omittedAtMs.length > 0) {
+                content.push(omittedImagesNote(omittedAtMs, config.limits.imageResponseBytes));
+              }
               diagnosticLog(config.debug, "get-frames-presentation", {
                 presentation: "individual",
                 requestedTimestamps: output.frames
@@ -661,7 +661,7 @@ export function buildMcpServer(
                   .join(","),
                 exactFramesReturned: output.frames.length,
                 inlineImageCount: emittedImages.size,
-                inlineImageBytes: inline ? uniqueBytes : 0,
+                inlineImageBytes: inlineBytes,
                 canonicalArtifactCount: output.frames.length,
                 canvasWidth: null,
                 canvasHeight: null,
@@ -669,7 +669,7 @@ export function buildMcpServer(
               });
               return success(
                 "get_frames",
-                config.debug,
+                config,
                 output,
                 framesOutput,
                 framesMcpOutput,
@@ -694,7 +694,8 @@ export function buildMcpServer(
             }
           }
         },
-      ),
+      );
+    },
   );
   server.registerResource(
     "investigation-artifact",

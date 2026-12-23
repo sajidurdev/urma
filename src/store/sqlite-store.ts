@@ -566,10 +566,13 @@ export class SqliteStore implements UrmaStore {
           return cue.trackId === next.trackId && cue.startMs === next.startMs &&
             cue.endMs === next.endMs && cue.text === next.text && cue.ordinal === next.ordinal;
         });
+        // A newer parser may split the same pinned caption bytes into different cues.
+        const reparsed = stored.metadata.parser !== track.metadata.parser &&
+          (pinned === undefined || pinned === track.metadata.captionArtifactId);
         if (
           stored.sourceRef !== track.sourceRef || stored.sourceRevision !== track.sourceRevision ||
           stored.language !== track.language || stored.kind !== track.kind ||
-          stored.providerTrackId !== track.providerTrackId || !sameCues ||
+          stored.providerTrackId !== track.providerTrackId || (!sameCues && !reparsed) ||
           (pinned !== undefined && pinned !== track.metadata.captionArtifactId)
         ) {
           throw new UrmaError(
@@ -578,7 +581,12 @@ export class SqliteStore implements UrmaStore {
             { detail: { refreshRequired: true, reason: "caption-snapshot-conflict" } },
           );
         }
-        if (pinned === undefined && track.metadata.captionArtifactId !== undefined) {
+        if (reparsed) {
+          this.#db.prepare("DELETE FROM transcript_segments WHERE track_id=?").run(track.id);
+          this.#insertSegments(track.id, segments);
+          this.#db.prepare("UPDATE transcript_tracks SET metadata_json=? WHERE id=?")
+            .run(JSON.stringify(track.metadata), track.id);
+        } else if (pinned === undefined && track.metadata.captionArtifactId !== undefined) {
           this.#db.prepare("UPDATE transcript_tracks SET metadata_json=? WHERE id=?")
             .run(JSON.stringify({ ...stored.metadata, captionArtifactId: track.metadata.captionArtifactId }), track.id);
         }
@@ -598,19 +606,37 @@ export class SqliteStore implements UrmaStore {
           track.acquiredAt,
           JSON.stringify(track.metadata),
         );
-      const insert = this.#db.prepare(
-        "INSERT INTO transcript_segments(track_id,start_ms,end_ms,text,ordinal) VALUES(?,?,?,?,?)",
-      );
-      for (const segment of segments) {
-        insert.run(
-          track.id,
-          segment.startMs,
-          segment.endMs,
-          segment.text,
-          segment.ordinal,
-        );
-      }
+      this.#insertSegments(track.id, segments);
     });
+  }
+
+  #insertSegments(trackId: string, segments: readonly Omit<StoredSegment, "id">[]): void {
+    const insert = this.#db.prepare(
+      "INSERT INTO transcript_segments(track_id,start_ms,end_ms,text,ordinal) VALUES(?,?,?,?,?)",
+    );
+    for (const segment of segments) {
+      insert.run(trackId, segment.startMs, segment.endMs, segment.text, segment.ordinal);
+    }
+  }
+
+  /** Blobs that are whole copies of local videos and nothing else. */
+  listLocalVideoCopies(): string[] {
+    return this.#all(this.#db.prepare(
+      `SELECT DISTINCT path FROM (
+         SELECT json_extract(descriptor_json,'$.safeMetadata.localSnapshot.video.blobPath') AS path
+         FROM source_snapshots
+       ) WHERE path IS NOT NULL AND path NOT IN (SELECT blob_path FROM artifact_contents)`,
+    )).map((row) => String(row.path));
+  }
+
+  isBlobReferenced(blobPath: string): boolean {
+    return this.#db.prepare(
+      `SELECT 1 FROM artifact_contents WHERE blob_path=?
+       UNION ALL
+       SELECT 1 FROM source_snapshots
+       WHERE json_extract(descriptor_json,'$.safeMetadata.localSnapshot.video.blobPath')=?
+       LIMIT 1`,
+    ).get(blobPath, blobPath) !== undefined;
   }
 
   listTranscriptTracks(sourceRef: SourceRef, revision: string): StoredTrack[] {

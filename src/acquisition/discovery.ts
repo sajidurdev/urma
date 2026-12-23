@@ -1,4 +1,5 @@
 import { setImmediate } from "node:timers/promises";
+import { primaryVideoStream } from "../core/video-stream.js";
 import type { UrmaConfig } from "../config.js";
 import { assertInterval } from "../core/coverage.js";
 import { UrmaError } from "../core/errors.js";
@@ -16,7 +17,7 @@ import { chooseFrameTransport } from "./transport-policy.js";
 import { parseStoredVideoCoverage } from "./video-timing.js";
 import { probedAnalysisDimensions, VisualAnalyzer } from "./visual-analysis.js";
 
-export const DISCOVERY_VERSION = "visual-transition-v3";
+export const DISCOVERY_VERSION = "visual-transition-v4";
 export type DiscoveryRequest = Readonly<{
   kind: "discover"; startMs?: number | undefined; endMs?: number | undefined;
   budget: number; maxFrames?: number | undefined; minRegionRatio?: number | undefined;
@@ -52,6 +53,15 @@ const SAMPLE_SHARE = 4;
 const MIN_REFINE_POINTS = 2, MAX_REFINE_POINTS = 16;
 /** Stop starting refinement decodes this close to the analysis deadline and keep observed intervals. */
 const REFINE_RESERVE_MS = 3_000;
+/** Cuts closer together than this are one cut, such as a flash. */
+const MIN_SHOT_MS = 400;
+/**
+ * Moving content counts as edited shots from two cuts on, spaced at least this far apart on average.
+ * One large jump can be a dialog opening, and several a second are flashing.
+ */
+const MIN_CUTS = 2, MIN_MEAN_SHOT_MS = 1_000;
+/** Most shot starts listed in one result; each costs a few bytes. */
+const MAX_REPORTED_SHOTS = 500;
 type Transition = Readonly<{ before: RgbFrame; after: RgbFrame; exactFrame: boolean; delta: VisualDelta }>;
 type FallbackReason = "many-changes" | "mostly-changing" | "range-too-long" | "keyframes-requested";
 type Survey = Readonly<{
@@ -131,7 +141,7 @@ export class DiscoveryAcquirer {
       const dimensions = probedAnalysisDimensions(probe);
       // Excluded regions are masked in analysis frames only; returned JPEGs stay unaltered.
       const masks = excludedRegions.map((region) => frameCropGeometry(region, dimensions.width, dimensions.height).pixels);
-      const stream = (probe.streams as Record<string, unknown>[]).find((item) => item.codec_type === "video")!;
+      const stream = primaryVideoStream(probe.streams as Record<string, unknown>[])!;
       const fps = Math.max(frameRate(stream.avg_frame_rate), frameRate(stream.r_frame_rate)) || 30;
       const spanMs = endMs - startMs;
       const versions = await collectBinaryVersions(this.config, ["ffmpeg"], budget.signal);
@@ -186,6 +196,8 @@ export class DiscoveryAcquirer {
       let flagged: Transition[] = [];
       let fallbackReason: FallbackReason | null = request.keyframeAssist ? "keyframes-requested" : null;
       let suggestedExcludeRegion: FrameCrop | null = null;
+      // Set when moving content is described by its camera cuts instead of by sampled differences.
+      let shotStartsMs: number[] | null = null;
       const pixels = spanMs / 1000 * fps * Number(stream.width) * Number(stream.height);
       if (!(pixels <= SEQUENTIAL_SURVEY_PIXELS)) fallbackReason ??= "range-too-long";
 
@@ -209,7 +221,7 @@ export class DiscoveryAcquirer {
         try {
           pass = await ffmpeg.rgbChanges(input, dimensions, {
             seekMs: inputSeek, endMs: inputSeek + spanMs, maxFrames: cap, timeoutMs: passTimeoutMs,
-            noise: STILL_NOISE, minStillMs: MIN_STILL_MS, sampleStrideMs: passStrideMs, branchCap, ...(masks.length ? { masks } : {}),
+            noise: STILL_NOISE, minStillMs: MIN_STILL_MS, sampleStrideMs: passStrideMs, branchCap, cuts: true, ...(masks.length ? { masks } : {}),
           }, budget.signal);
         } catch (error) {
           // Only this pass's own time cap falls back; cancellation and the job deadline still fail the call.
@@ -246,13 +258,21 @@ export class DiscoveryAcquirer {
         } else {
           flagged = changes.filter(qualifies).sort(byRank);
           survey = { mode: "every-frame", stillNoise: STILL_NOISE, samples: null, strideMs: null, largestGapMs: null,
-            busyIntervals: [...busy].sort((a, b) => (b.endMs - b.startMs) - (a.endMs - a.startMs) || a.startMs - b.startMs).slice(0, 5),
-            busyMs, flaggedIntervals: flagged.length, fallbackReason: null, suggestedExcludeRegion: persistentRegion(flagged) };
+            busyIntervals: longest(busy), busyMs, flaggedIntervals: flagged.length, fallbackReason: null,
+            suggestedExcludeRegion: persistentRegion(flagged) };
+        }
+        // Moving content has no still states to compare, but its cuts were logged for every frame.
+        const cuts = fallbackReason !== null && pass.complete
+          ? separateCuts(pass.cuts.map((time) => time + offset), startMs, endMs) : [];
+        if (cuts.length >= MIN_CUTS && spanMs / (cuts.length + 1) >= MIN_MEAN_SHOT_MS) {
+          shotStartsMs = [startMs, ...cuts];
+          survey = { mode: "every-frame", stillNoise: STILL_NOISE, samples: null, strideMs: null, largestGapMs: null,
+            busyIntervals: longest(busy), busyMs, flaggedIntervals: cuts.length, fallbackReason, suggestedExcludeRegion };
         }
       }
 
       // Sampled fallback: survey the range at even intervals, then refine each difference.
-      if (fallbackReason !== null) {
+      if (fallbackReason !== null && shotStartsMs === null) {
         const budgetLeft = maxFrames - decoded;
         const surveyFrames = Math.max(2, Math.floor(budgetLeft / 2));
         let strideMs = spanMs / surveyFrames;
@@ -316,7 +336,13 @@ export class DiscoveryAcquirer {
         return seen.has(key) ? false : (seen.add(key), true);
       });
       const kept = unique.slice(0, request.budget).sort((a, b) => a.after.presentationTimeMs - b.after.presentationTimeMs);
-      const candidateCount = flagged.length - selected.length + unique.length;
+      const shots = shotStartsMs === null ? null : {
+        count: shotStartsMs.length,
+        startsMs: shotStartsMs.slice(0, MAX_REPORTED_SHOTS),
+        frameTimesMs: shotFrameTimes(shotStartsMs, endMs, request.budget),
+      };
+      const candidateCount = shots ? shots.count : flagged.length - selected.length + unique.length;
+      const shown = shots ? new Set(shots.frameTimesMs.map((time) => shots.startsMs.findLastIndex((start) => start <= time))).size : kept.length;
       const result = {
         policy: DISCOVERY_VERSION,
         semanticInterpretation: false as const, continuousObservation: false as const,
@@ -325,7 +351,11 @@ export class DiscoveryAcquirer {
         minRegionRatio, excludedRegions,
         budget: request.budget, maxFrames, decodedAnalysisFrames: decoded,
         survey: survey!,
-        candidateCount, omittedCandidateCount: candidateCount - kept.length,
+        candidateCount, omittedCandidateCount: Math.max(0, candidateCount - shown),
+        selection: shots ? "shots" as const : "changes" as const,
+        shots,
+        // Every change found, not only the ones returned as frames, so none is hidden by the budget.
+        changeTimesMs: shots ? [] : [...new Set(flagged.map((transition) => Math.floor(transition.after.presentationTimeMs)))].sort((a, b) => a - b),
         candidates: kept.map((transition) => {
           const region = transition.delta.regions[0];
           return {
@@ -346,6 +376,54 @@ export class DiscoveryAcquirer {
       return result;
     });
   }
+}
+
+function longest(busy: readonly { startMs: number; endMs: number }[]) {
+  return [...busy].sort((a, b) => (b.endMs - b.startMs) - (a.endMs - a.startMs) || a.startMs - b.startMs).slice(0, 5);
+}
+
+/** Cut times inside the range, without the first decoded frame and without bursts. */
+function separateCuts(times: readonly number[], startMs: number, endMs: number): number[] {
+  const cuts: number[] = [];
+  for (const time of times) {
+    if (time - (cuts.at(-1) ?? startMs) >= MIN_SHOT_MS && time < endMs) cuts.push(time);
+  }
+  return cuts;
+}
+
+/**
+ * Times to show for a list of shots. With more shots than frames, the range is split into equal parts
+ * and each shows its longest shot, so the whole timeline is covered. With frames to spare, long shots
+ * get more than one, which shows how they progress.
+ */
+function shotFrameTimes(starts: readonly number[], endMs: number, budget: number): number[] {
+  const shots = starts.map((startMs, index) => ({ startMs, lengthMs: (starts[index + 1] ?? endMs) - startMs, frames: 0 }));
+  const longestFirst = [...shots].sort((a, b) => b.lengthMs - a.lengthMs || a.startMs - b.startMs);
+  let left = budget;
+  if (shots.length > budget) {
+    const partMs = (endMs - starts[0]!) / budget;
+    for (let part = 0; part < budget; part++) {
+      const shot = longestFirst.find((item) =>
+        Math.min(budget - 1, Math.floor((item.startMs + item.lengthMs / 2 - starts[0]!) / partMs)) === part);
+      if (shot) { shot.frames = 1; left--; }
+    }
+    for (const shot of longestFirst) if (left > 0 && shot.frames === 0) { shot.frames = 1; left--; }
+  } else {
+    for (const shot of shots) shot.frames = 1;
+    left -= shots.length;
+    while (left > 0) {
+      let widest: (typeof shots)[number] | undefined;
+      for (const shot of shots) {
+        const spacing = shot.lengthMs / (shot.frames + 1);
+        if (spacing >= MIN_SHOT_MS && (!widest || spacing > widest.lengthMs / (widest.frames + 1))) widest = shot;
+      }
+      if (!widest) break;
+      widest.frames++;
+      left--;
+    }
+  }
+  return shots.flatMap((shot) => Array.from({ length: shot.frames }, (_, index) =>
+    Math.floor(shot.startMs + (index + 0.5) * shot.lengthMs / shot.frames)));
 }
 
 /** Spans not covered by a still period: changes there were continuous and are not localized. */

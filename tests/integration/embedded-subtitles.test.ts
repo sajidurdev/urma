@@ -22,7 +22,7 @@ async function fixture(t: test.TestContext, codec = "subrip", offset = 0, multip
     ...(multiple ? ["-i", second] : []), "-map", "0:v:0", "-map", "1:s:0", ...(multiple ? ["-map", "2:s:0"] : []),
     "-c:v", "libx264", "-c:s", codec, "-metadata:s:s:0", "language=eng", "-disposition:s:0", multiple ? "0" : "default",
     ...(multiple ? ["-metadata:s:s:1", "language=fra", "-disposition:s:1", "default"] : []), "-output_ts_offset", String(offset), "-y", video], { timeoutMs: 30_000 });
-  const base = loadConfig({ URMA_DATA_DIR: path.join(directory, "data"), URMA_LOCAL_ROOTS: directory });
+  const base = loadConfig({ URMA_STRUCTURED_OUTPUT: "1", URMA_DATA_DIR: path.join(directory, "data"), URMA_LOCAL_ROOTS: directory });
   const config = resourceBytes ? { ...base, limits: { ...base.limits, resourceBytes } } : base;
   const app = await openUrma(config), server = buildMcpServer(app.evidence, app.store, app.blobs, app.config);
   const client = new Client({ name: "embedded-subtitle-test", version: "1" });
@@ -87,7 +87,7 @@ test("refresh discovers embedded tracks without rewriting an older local snapsho
   const snapshot = app.store.getSnapshot(inspected.sourceRef, inspected.source.snapshotRevision)!;
   const locator = app.store.getLocator(inspected.sourceRef, snapshot.descriptor.reopenLocatorDigest as string)!;
   const legacyRevision = `local:v2:${"1".repeat(64)}`;
-  const upgraded = await openUrma(loadConfig({ URMA_DATA_DIR: path.join(directory, "upgraded-data"), URMA_LOCAL_ROOTS: directory }));
+  const upgraded = await openUrma(loadConfig({ URMA_STRUCTURED_OUTPUT: "1", URMA_DATA_DIR: path.join(directory, "upgraded-data"), URMA_LOCAL_ROOTS: directory }));
   try {
     upgraded.store.putSourceSnapshot({ source: { ...source, latestRevision: legacyRevision },
       snapshot: { ...snapshot, revision: legacyRevision, descriptor: { ...snapshot.descriptor, captionTracks: [] } }, locators: [locator] });

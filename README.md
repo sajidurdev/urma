@@ -53,8 +53,9 @@ You need:
    npx -y urma-mcp@latest setup
    ```
 
-   Setup installs and verifies Urma, FFmpeg, ffprobe, and yt-dlp. It prints the
-   **Node executable** and **launcher** paths needed by your client.
+   Setup installs and verifies Urma, FFmpeg, ffprobe, and yt-dlp. It then prints
+   ready-to-paste commands for Claude Code and Codex, and a JSON block for other
+   clients. After setup, `npx -y urma-mcp@latest` also works as the server command.
 
 2. In your MCP client's configuration, add a local server. For clients using
    `mcpServers` JSON, merge this entry into the existing configuration:
@@ -158,6 +159,9 @@ user-owned and local; network and UNC installation directories are unsupported.
 - `URMA_DEBUG=1` or `true` enables diagnostics on stderr. `URMA_DEBUG_FILE` also
   appends JSONL logs to a file when debugging is enabled. Review logs before sharing.
 - `URMA_FONT` optionally selects a font file for image labels and coordinate rulers.
+- `URMA_STRUCTURED_OUTPUT=1` or `true` returns typed `structuredContent` with
+  output schemas, for programs that parse results. Leave it unset for agents:
+  some clients then show the model the data and drop the images.
 
 ### Acquisition limits
 
@@ -169,9 +173,15 @@ Override these settings with positive integers. Byte settings use bytes;
 | `URMA_MAX_TARGETED_MEDIA_BYTES` | 67,108,864 (64 MiB) |
 | `URMA_MAX_NAVIGATION_COPY_BYTES` | 268,435,456 (256 MiB); also bounds timeline validation |
 | `URMA_MAX_REUSABLE_EVIDENCE_MEDIA_BYTES` | 536,870,912 (512 MiB) |
+| `URMA_MAX_LOCAL_COPY_BYTES` | 10,737,418,240 (10 GiB); copies of local videos |
 | `URMA_MAX_REMOTE_ACQUISITION_WALL_MS` | 180,000 (3 minutes) |
 | `URMA_MAX_FRAME_SCHEDULE_PAGE_TARGETS` | 12; cannot exceed 12 |
 | `URMA_MAX_FRAME_SCHEDULE_TARGETS` | 120 |
+
+Urma works from a private copy of each local video, so results stay tied to the
+exact file you inspected. A copy unused for seven days is removed, and so are the
+longest unused ones beyond the limit above. Inspect the file again to restore one.
+Your original file is never changed or removed.
 
 Inline images have a fixed 8 MiB response limit; resource reads have a fixed
 32 MiB limit. See [tool-specific limits](https://github.com/sajidurdev/urma/blob/main/docs/TOOLS.md#limits-and-errors)

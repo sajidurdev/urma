@@ -154,6 +154,8 @@ export interface UrmaStore {
   getArtifact(artifactId: ArtifactId): StoredArtifact | null;
   getArtifactByRequest(requestKey: string): StoredArtifact | null;
   listArtifacts(sourceRef: SourceRef, revision: string): StoredArtifact[];
+  listLocalVideoCopies(): string[];
+  isBlobReferenced(blobPath: string): boolean;
   beginAcquisition(acquisition: StoredAcquisition): void;
   finishAcquisition(
     id: string,

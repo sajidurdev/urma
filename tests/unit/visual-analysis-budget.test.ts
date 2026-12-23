@@ -40,8 +40,8 @@ test("RGB decoding enforces frame/byte/thread limits and rejects malformed or un
     assert.equal(options?.maxStdoutBytes, 4 * 64 * 36 * 3);
     assert.equal(options?.timeoutMs, 2000);
     assert(args.includes("-max_pixels"));
-    assert.equal(args[args.indexOf("-max_alloc") + 1], "67108864");
-    assert.equal(args[args.indexOf("-max_pixels") + 1], "8388608");
+    assert.equal(args[args.indexOf("-max_alloc") + 1], String(128 * 1024 * 1024));
+    assert.equal(args[args.indexOf("-max_pixels") + 1], String(8192 * 4352));
     assert(args.includes("-copyts") && args.includes("-start_at_zero"));
     assert(!args.includes("-skip_frame"), "fine decoding never relies on keyframes");
     assert.equal(args[args.indexOf("-vf") + 1], "scale=64:36:flags=area,setsar=1,format=rgb24,showinfo");
@@ -159,10 +159,10 @@ test("the native decoder rejects input images above the analysis pixel budget", 
   const directory = await mkdtemp(path.join(os.tmpdir(), "urma-rgb-pixel-cap-"));
   t.after(async () => { await rm(directory, { recursive: true, force: true }); });
   const file = path.join(directory, "large.jpg");
-  await runChecked("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "color=c=red:s=3000x3000",
+  await runChecked("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "color=c=red:s=9000x4000",
     "-frames:v", "1", "-y", file], { timeoutMs: 30_000 });
   await assert.rejects(new Ffmpeg(loadConfig({})).rgbFrames(file,
-    { width: 144, height: 144, aspectRatioError: 0 }, { seekMs: 0, endMs: 1000, maxFrames: 1, timeoutMs: 2000 }), /8388608/u);
+    { width: 144, height: 144, aspectRatioError: 0 }, { seekMs: 0, endMs: 1000, maxFrames: 1, timeoutMs: 2000 }), /35651584/u);
 });
 
 test("subtitle decoding validates stream indices and uses bounded descriptor-only input", async () => {
@@ -194,7 +194,7 @@ test("JPEG extraction reports rational decoded PTS and leaves unreliable timing 
   const ffmpeg = new Ffmpeg(loadConfig({}), null, async (executable, args, options) => {
     assert(args.includes("-copyts") && args.includes("-start_at_zero"));
     assert.equal(args[args.indexOf("-fps_mode") + 1], "passthrough");
-    assert(!args.includes("-map"), "uncropped JPEG extraction preserves FFmpeg's existing default stream selection");
+    assert.equal(args[args.indexOf("-map") + 1], "0:V:0", "every extraction reads the stream inspection measured, never cover art");
     assert.equal(options?.inputFile, "pinned.mp4");
     await writeFile(output, Buffer.from([255, 216, 255, 217]));
     return { executable, args, code: 0, wallMs: 1, stdout: Buffer.alloc(0), stderr: Buffer.from(stderr) };
@@ -219,7 +219,7 @@ test("full-resolution verification keeps strict hash, geometry, and output bound
   const ffmpeg = new Ffmpeg(loadConfig({}), null, async (executable, args, options) => {
     calls++;
     assert.equal(options?.maxStdoutBytes, 1024);
-    assert.equal(args[args.indexOf("-max_pixels") + 1], "8388608");
+    assert.equal(args[args.indexOf("-max_pixels") + 1], String(8192 * 4352));
     assert.equal(args[args.indexOf("-threads") + 1], "1");
     assert(!args[args.indexOf("-vf") + 1]!.includes("scale"));
     return { executable, args, code: 0, wallMs: 1,

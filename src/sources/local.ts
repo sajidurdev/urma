@@ -12,6 +12,7 @@ import {
   type SourceRef,
 } from "../core/ids.js";
 import type { BlobStore, BlobWrite } from "../store/blob-store.js";
+import type { UrmaStore } from "../store/store.js";
 
 function isUnc(value: string): boolean {
   return value.startsWith("\\\\") || value.startsWith("//");
@@ -147,12 +148,28 @@ export function parseLocalSnapshot(value: unknown): LocalSnapshot | null {
   return { version: "local-snapshot-v1", video, caption };
 }
 
+/** Drop local video copies nobody has needed lately. Never fails the caller. */
+export async function pruneLocalVideoCopies(
+  store: Pick<UrmaStore, "listLocalVideoCopies">,
+  blobs: Pick<BlobStore, "pruneCopies">,
+  maxBytes: number,
+  keep?: string,
+): Promise<void> {
+  try {
+    await blobs.pruneCopies(store.listLocalVideoCopies(), maxBytes, keep);
+  } catch {
+    // Cleanup is best effort; the next start tries again.
+  }
+}
+
 /** Pin the admitted local bundle as immutable, content-addressed blobs */
 export async function pinLocalBundle(
   identity: LocalBundleIdentity,
-  blobs: Pick<BlobStore, "putFile">,
+  blobs: Pick<BlobStore, "putFile"> & Partial<Pick<BlobStore, "touch">>,
 ): Promise<PinnedLocalBundle> {
   const video = await blobs.putFile(identity.canonicalPath);
+  // A copy's mtime is its last use; cleanup goes by it.
+  await blobs.touch?.(video.absolutePath);
   const caption = identity.captionSidecar === null
     ? null
     : await blobs.putFile(identity.captionSidecar);
@@ -162,7 +179,7 @@ export async function pinLocalBundle(
 /** Resolve the retained local video blob or fail closed */
 export async function verifyPinnedLocalVideo(
   value: unknown,
-  blobs: Pick<BlobStore, "verify">,
+  blobs: Pick<BlobStore, "verify"> & Partial<Pick<BlobStore, "touch">>,
 ): Promise<string> {
   const snapshot = parseLocalSnapshot(value);
   if (!snapshot) {
@@ -173,7 +190,9 @@ export async function verifyPinnedLocalVideo(
     );
   }
   try {
-    return await blobs.verify(snapshot.video.artifactId, snapshot.video.blobPath);
+    const file = await blobs.verify(snapshot.video.artifactId, snapshot.video.blobPath);
+    await blobs.touch?.(file);
+    return file;
   } catch (error) {
     throw new UrmaError(
       "SOURCE_UNAVAILABLE",
