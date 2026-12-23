@@ -48,54 +48,32 @@ In your terminal (no need to clone the repository):
 npx -y urma-mcp@latest setup
 ```
 
-Setup installs and verifies Urma, FFmpeg, ffprobe, and yt-dlp. On a first
-install in an interactive terminal, it then opens
-[add-mcp](https://www.npmjs.com/package/add-mcp) so you can pick which clients
-to connect. If you connect them there, skip to step 3.
-
-### 2. Connect your client
-
-Every client runs the same command: `npx -y urma-mcp@latest`. Use one of these.
-
-[![Add Urma to Cursor](https://cursor.com/deeplink/mcp-install-dark.svg)](https://cursor.com/install-mcp?name=urma&config=eyJjb21tYW5kIjoibnB4IiwiYXJncyI6WyIteSIsInVybWEtbWNwQGxhdGVzdCJdfQ%3D%3D)
-[![Install Urma in VS Code](https://img.shields.io/badge/VS_Code-Install_Urma-0098FF)](https://vscode.dev/redirect?url=vscode%3Amcp%2Finstall%3F%257B%2522name%2522%253A%2522urma%2522%252C%2522command%2522%253A%2522npx%2522%252C%2522args%2522%253A%255B%2522-y%2522%252C%2522urma-mcp%2540latest%2522%255D%257D)
-
-**Claude Code**, as a server:
-
-```sh
-claude mcp add --scope user urma "--" npx -y urma-mcp@latest
-```
-
-Or as a plugin, which adds a skill that tells Claude how to use the tools. Run
-these inside Claude Code, and use the plugin or the command above, not both:
+Setup installs Urma, FFmpeg, ffprobe, and yt-dlp, then lists the AI apps it finds
+on your computer:
 
 ```text
-/plugin marketplace add sajidurdev/urma
-/plugin install urma@urma
+Which AI apps should use Urma?
+
+  1. Claude Code
+  2. Codex
+  3. Cursor
+
+Press Enter to connect all of them, type numbers such as 1 2, or type n to skip:
 ```
 
-**Codex** (CLI, IDE extension, and the ChatGPT desktop app, which share one
-configuration):
+It can connect Claude Code, Claude Desktop, Codex, Cursor, VS Code, Gemini CLI,
+Windsurf, Zed, Devin, OpenCode, and others. Your other settings stay as they
+are. To connect another app later:
 
 ```sh
-codex mcp add urma "--" npx -y urma-mcp@latest
+npx -y urma-mcp@latest connect
 ```
 
-Or add it to `~/.codex/config.toml`. The longer timeouts cover a slow first
-`npx` start and long videos:
+<details>
+<summary>Connect an app by hand</summary>
 
-```toml
-[mcp_servers.urma]
-command = "npx"
-args = ["-y", "urma-mcp@latest"]
-startup_timeout_sec = 60
-tool_timeout_sec = 600
-```
-
-ChatGPT on the web cannot start local servers, so it cannot use Urma.
-
-**Claude Desktop, Antigravity, Devin, and other JSON clients:** merge this into
-the client's MCP configuration:
+Every app runs the same command: `npx -y urma-mcp@latest`. Most take this entry
+in their MCP configuration:
 
 ```json
 {
@@ -108,24 +86,30 @@ the client's MCP configuration:
 }
 ```
 
-| Client | Configuration file |
-| --- | --- |
-| Claude Desktop | Settings → Developer → Edit Config |
-| Antigravity | `~/.gemini/config/mcp_config.json` |
-| Devin Desktop and CLI | `~/.config/devin/mcp_config.json`; on Windows `%APPDATA%\devin\mcp_config.json` |
+For Codex, add this to `~/.codex/config.toml`. The longer timeouts cover a slow
+first start and long videos:
 
-**Any other client**, including Gemini CLI, Windsurf, Zed, Cline, and
-OpenCode: [add-mcp](https://www.npmjs.com/package/add-mcp) writes the entry for
-you. It does not cover Devin.
-
-```sh
-npx -y add-mcp@2.6.1 "npx -y urma-mcp@latest" --name urma --global
+```toml
+[mcp_servers.urma]
+command = "npx"
+args = ["-y", "urma-mcp@latest"]
+startup_timeout_sec = 60
+tool_timeout_sec = 600
 ```
 
-add-mcp replaces an existing `urma` entry, including its `env` settings. When
-it edits Codex's `config.toml`, it also removes that file's comments.
+In Claude Code you can use the plugin instead, which adds a skill that tells Claude
+how to use the tools. Skip Claude Code in the list above if you do:
 
-### 3. Restart and try it
+```text
+/plugin marketplace add sajidurdev/urma
+/plugin install urma@urma
+```
+
+ChatGPT on the web cannot start local servers, so it cannot use Urma.
+
+</details>
+
+### 2. Restart and try it
 
 Restart your client and check that it lists `inspect_video`,
 `search_transcript`, `read_transcript`, `get_overview`, and `get_frames`. Then
@@ -144,7 +128,7 @@ command until you run it.
 [npm versions](https://www.npmjs.com/package/urma-mcp?activeTab=versions) for
 published versions.
 
-### If a client cannot start `npx`
+### If an app cannot start `npx`
 
 Some desktop apps, especially on macOS, do not see the `PATH` your terminal
 uses. Setup prints an entry with absolute paths to use instead:
@@ -209,7 +193,7 @@ video or audio, even if they are renamed. Network paths are blocked.
 To limit Urma to certain folders, add `URMA_LOCAL_ROOTS` with their absolute paths.
 Set it to an empty value to turn local videos off. Separate multiple paths with `;` on
 Windows or `:` on macOS/Linux. The Claude Code plugin has no `env` entry to
-edit, so to use this setting add Urma as a [server](#2-connect-your-client) instead.
+edit, so to use this setting add Urma from the [app list](#1-install) instead.
 Merge this macOS/Linux example into `env`, creating it if the entry has none:
 
 ```json

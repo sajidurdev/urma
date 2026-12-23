@@ -16,7 +16,7 @@ and `plugins/urma/`. It is live once those files are on the default branch.
 
 ## Release order
 
-The README, plugin, and install buttons all run `npx -y urma-mcp@latest`, which
+The README, plugin, and app picker all use `npx -y urma-mcp@latest`, which
 works as a server command from 0.4.0. Run the `stable` release as soon as the
 change is merged. Until npm has 0.4.0, those instructions fail.
 

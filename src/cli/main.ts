@@ -3,7 +3,7 @@ import { stat } from "node:fs/promises";
 import path from "node:path";
 import { loadConfig } from "../config.js";
 import { normalizeError, UrmaError } from "../core/errors.js";
-import { connectClients, connectCommand } from "../distribution/connect.js";
+import { connectApps, connectCommand } from "../distribution/connect.js";
 import { setup } from "../distribution/installer.js";
 import { chooseDataRoot, defaultDataRoot } from "../distribution/paths.js";
 import { startStdioServer } from "../mcp/stdio.js";
@@ -24,6 +24,17 @@ async function main() {
   }
   if (args.length === 1 && (args[0] === "--version" || args[0] === "-v")) {
     process.stdout.write(`${URMA_VERSION}\n`);
+    return;
+  }
+  // Scripts and agents cannot answer the app picker
+  const interactive = Boolean(process.stdin.isTTY && process.stdout.isTTY);
+  if (args[0] === "connect" && (args.length === 1 || (args.length === 3 && args[1] === "--data-dir"))) {
+    const root = path.resolve(args[2] ?? chooseDataRoot());
+    if (interactive) await connectApps(root === defaultDataRoot() ? undefined : root);
+    else {
+      process.stderr.write(`Run this in a terminal to choose your AI apps: ${connectCommand(args[2])}\n`);
+      process.exitCode = 2;
+    }
     return;
   }
   if (args[0] === "setup") {
@@ -70,19 +81,15 @@ async function main() {
     if (client === undefined) {
       const root = path.dirname(result.launcherPath);
       const customRoot = root === defaultDataRoot() ? undefined : root;
-      // Scripts and agents cannot answer the client picker
-      const interactive = Boolean(process.stdin.isTTY && process.stdout.isTTY);
-      const connected = !noRegister && firstInstall && interactive && await connectClients(customRoot);
-      if (!connected) {
-        process.stdout.write(`To connect an MCP client, run: ${connectCommand(customRoot)}\n`);
-      }
       process.stdout.write(
-        `If a client cannot start npx, use this entry instead: ${JSON.stringify({
+        `If an app cannot start npx, use this entry instead: ${JSON.stringify({
           command: result.nodeExecutable,
           args: [result.launcherPath],
           env: { URMA_DATA_DIR: root },
         })}\n`,
       );
+      if (!noRegister && firstInstall && interactive) await connectApps(customRoot);
+      else process.stdout.write(`To connect an AI app, run: ${connectCommand(customRoot)}\n`);
     }
     return;
   }
@@ -98,7 +105,7 @@ async function main() {
     process.exitCode = report.ok ? 0 : 1;
     return;
   }
-  process.stderr.write("Usage: urma [setup [--data-dir PATH] [--no-register | --client generic --config PATH] | doctor | --version | -v]\n");
+  process.stderr.write("Usage: urma [setup [--data-dir PATH] [--no-register | --client generic --config PATH] | connect [--data-dir PATH] | doctor | --version | -v]\n");
   process.exitCode = 2;
 }
 try {
