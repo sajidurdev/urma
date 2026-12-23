@@ -38,6 +38,7 @@
   },
   "packageManager": "pnpm@12.23.0",
   "dependencies": {
+    "add-mcp": "2.8.0",
     "@modelcontextprotocol/server": "2.4.0",
     "lzma-wasm": "1.0.7",
     "zod": "4.6.7"

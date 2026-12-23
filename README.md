@@ -47,62 +47,111 @@ You need:
 - An MCP client that starts local servers over standard input/output (stdio).
   Visual questions also require a client and model that can read tool images.
 
-1. In your terminal, install Urma. You don't need to clone the repository.
+### 1. Install
 
-   ```sh
-   npx -y urma-mcp@latest setup
-   ```
+Run this in your terminal. You don't need to clone the repository.
 
-   Setup installs and verifies Urma, FFmpeg, ffprobe, and yt-dlp. It prints the
-   **Node executable** and **launcher** paths needed by your client.
+```sh
+npx -y urma-mcp@latest setup
+```
 
-2. In your MCP client's configuration, add a local server. For clients using
-   `mcpServers` JSON, merge this entry into the existing configuration:
+Setup downloads Urma, FFmpeg, ffprobe, and yt-dlp (about 200 MB), then lists the
+AI apps it finds on your computer:
 
-   ```json
-   {
-     "mcpServers": {
-       "urma": {
-         "command": "/absolute/path/to/node",
-         "args": ["/absolute/path/to/Urma/launcher-v1.mjs"],
-         "env": {
-           "URMA_DATA_DIR": "/absolute/path/to/Urma"
-         }
-       }
-     }
-   }
-   ```
+```text
+Which AI apps should use Urma?
 
-   Replace `command` and the launcher argument with the paths printed by setup.
-   Set `URMA_DATA_DIR` to the folder containing the launcher. On Windows, escape
-   backslashes in JSON, for example `C:\\Users\\you\\AppData\\Local\\Urma`.
-   For other configuration formats, enter the same command, argument, and
-   environment variable in a local stdio server entry. Your client's documentation
-   identifies its configuration location.
+  1. Claude Code
+  2. Codex
+  3. Cursor
 
-3. Save the configuration and restart your client. Check that it lists
-   `inspect_video`, `search_transcript`, `read_transcript`, `get_overview`, and `get_frames`.
-4. Give your agent a public video URL and a question, such as the [example](#example).
-   For a local file, [allow its folder](#local-videos) first.
+Press Enter to connect all of them, type numbers such as 1 2, or type n to skip:
+```
+
+It can connect Claude Code, Claude Desktop, Codex, Cursor, VS Code, Gemini CLI,
+Windsurf, Zed, Devin, OpenCode, and others. Your other settings stay as they are.
+To connect another app later:
+
+```sh
+npx -y urma-mcp@latest connect
+```
+
+### 2. Restart and try it
+
+Restart your AI app, then give it a public video URL and a question, such as the
+[example](#example). For a video on your computer, [allow its folder](#local-videos)
+first. If the app lists its tools, look for `inspect_video`, `search_transcript`,
+`read_transcript`, `get_overview`, and `get_frames`.
 
 `@latest` selects the newest published npm release. See
 [GitHub Releases](https://github.com/sajidurdev/urma/releases) and
 [npm versions](https://www.npmjs.com/package/urma-mcp?activeTab=versions) for
 published versions.
 
-### Optional JSON registration
+### Connect an app by hand
 
-Setup can write the client entry instead of configuring it manually. Replace
-this placeholder with the absolute path to your client's actual JSON file:
+Every app starts Urma the same way. Most take this entry in their MCP
+configuration. `--prefer-offline` lets Urma start when npm cannot be reached:
+
+```json
+{
+  "mcpServers": {
+    "urma": {
+      "command": "npx",
+      "args": ["-y", "--prefer-offline", "urma-mcp@latest"]
+    }
+  }
+}
+```
+
+For Codex, add this to `~/.codex/config.toml`. The longer timeouts cover a slow
+first start and long videos:
+
+```toml
+[mcp_servers.urma]
+command = "npx"
+args = ["-y", "--prefer-offline", "urma-mcp@latest"]
+startup_timeout_sec = 60
+tool_timeout_sec = 600
+```
+
+ChatGPT on the web cannot start local servers, so it cannot use Urma.
+
+If you connect an app before running setup, Urma's tools reply with the setup
+command until you run it.
+
+### If an app cannot start `npx`
+
+Some desktop apps, especially on macOS, do not see the `PATH` your terminal uses.
+Give them full paths instead. `node -p process.execPath` prints the Node path, and
+the launcher is in the [installation directory](#storage-and-optional-settings):
+
+```json
+{
+  "mcpServers": {
+    "urma": {
+      "command": "/absolute/path/to/node",
+      "args": ["/absolute/path/to/Urma/launcher-v1.mjs"],
+      "env": {
+        "URMA_DATA_DIR": "/absolute/path/to/Urma"
+      }
+    }
+  }
+}
+```
+
+On Windows, escape backslashes in JSON, for example
+`C:\\Users\\you\\AppData\\Local\\Urma`. Use the same Node that ran setup.
+
+Setup can also write this entry into a JSON file you name. It preserves unrelated
+entries and updates Urma's command, arguments, and `env.URMA_DATA_DIR`:
 
 ```sh
 npx -y urma-mcp@latest setup --client generic --config "/absolute/path/to/mcp.json"
 ```
 
-Setup preserves unrelated entries and updates Urma's command, arguments, and
-`env.URMA_DATA_DIR`. Restart the client afterward. A registration failure is
-reported separately from installation; a healthy runtime can still be connected
-manually.
+A registration failure is reported separately from installation; a healthy
+runtime can still be connected manually.
 
 ## Architecture
 
@@ -120,7 +169,8 @@ Set environment variables in your client's Urma `env` entry, then restart the cl
 
 Local access is disabled by default. Add `URMA_LOCAL_ROOTS` with the absolute
 paths of allowed folders. Separate multiple paths with `;` on Windows or `:`
-on macOS/Linux. Merge this macOS/Linux example into `env`, keeping `URMA_DATA_DIR`:
+on macOS/Linux. Merge this macOS/Linux example into the entry's `env`, adding `env`
+if it has none:
 
 ```json
 {
@@ -150,7 +200,8 @@ To choose another directory, set `URMA_DATA_DIR` or run:
 npx -y urma-mcp@latest setup --data-dir "/absolute/path/to/Urma"
 ```
 
-Use the same directory in your MCP configuration. It must be
+Setup and `connect --data-dir` add that directory to the apps they connect. If you
+connect one by hand, set `URMA_DATA_DIR` in its `env`. The directory must be
 user-owned and local; network and UNC installation directories are unsupported.
 
 - `URMA_ALLOW_UNC=1` or `true` permits UNC video inputs within allowed roots.
@@ -208,11 +259,11 @@ sent to a model service. Urma is intended for one trusted local user; see the
 
 Run setup again to update Urma, then restart your MCP client. Running servers
 keep their selected version; a failed update leaves the previous installation
-selected. Normal server startup does not download tools or check for updates.
+selected. Starting Urma does not download tools or check for updates.
 
-If the client does not list Urma, check its configuration location and the absolute
-Node and launcher paths. Use the paths printed by setup to check the installed
-version or run `doctor`. For a custom data directory, set `URMA_DATA_DIR` first,
+If the client does not list Urma, restart it and check its `urma` entry. Use the
+Node and launcher paths [described above](#if-an-app-cannot-start-npx) to check the
+installed version or run `doctor`. For a custom data directory, set `URMA_DATA_DIR` first,
 and use the same environment settings as your MCP client.
 
 In a macOS or Linux shell, replace the paths and run:

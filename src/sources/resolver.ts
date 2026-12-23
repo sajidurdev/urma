@@ -391,9 +391,7 @@ export class SourceResolver {
         cacheHit: freshness === "reuse",
       };
     }
-    const source = await inspectLocal(pinned, this.config, signal);
-    this.#save(source, []);
-    return { source, cacheHit: false };
+    return { source: this.#saveLocal(await inspectLocal(pinned, this.config, signal)), cacheHit: false };
   }
 
   async #pinLocalBundle(input: string): Promise<PinnedLocalBundle> {
@@ -463,8 +461,7 @@ export class SourceResolver {
     }
     const source = await inspectLocal(pinned, this.config, signal);
     if (source.sourceRef !== stored.sourceRef) throw new UrmaError("SOURCE_UNAVAILABLE", "Refresh resolved a different local logical source; the old snapshot remains unchanged");
-    this.#save(source, []);
-    return { source, cacheHit: false };
+    return { source: this.#saveLocal(source), cacheHit: false };
   }
 
   #recordLocators(source: ResolvedSource, aliases: readonly string[]): void {
@@ -473,6 +470,22 @@ export class SourceResolver {
       snapshot: snapshotFromResolved(source),
       locators: locatorsFor(source, aliases),
     });
+  }
+
+  // Another server may save the same content revision while this one probes it
+  #saveLocal(source: ResolvedSource): ResolvedSource {
+    try {
+      this.#save(source, []);
+      return source;
+    } catch (error) {
+      const stored = this.store.getSource(source.sourceRef);
+      // Only a snapshot saved as the latest one can come from such a race
+      const winner = stored?.latestRevision === source.revision
+        ? this.store.getSnapshot(source.sourceRef, source.revision)
+        : null;
+      if (!stored || !winner) throw error;
+      return materializeResolvedSource(this.store, stored, winner);
+    }
   }
 
   #save(source: ResolvedSource, aliases: readonly string[]): void {
