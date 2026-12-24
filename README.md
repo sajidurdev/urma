@@ -301,6 +301,7 @@ steps, and sanitized doctor output or setup error. Report vulnerabilities
 - [Tool reference](https://github.com/sajidurdev/urma/blob/main/docs/TOOLS.md): parameters, results, limits, and evidence semantics.
 - [Contributing](https://github.com/sajidurdev/urma/blob/main/.github/CONTRIBUTING.md): development, testing, and engineering constraints.
 - [Security](https://github.com/sajidurdev/urma/blob/main/.github/SECURITY.md): reporting, trust boundaries, and limitations.
+- [Changelog](https://github.com/sajidurdev/urma/blob/main/CHANGELOG.md): what changed in each version.
 - [GitHub Releases](https://github.com/sajidurdev/urma/releases): published release notes and assets.
 
 ## License

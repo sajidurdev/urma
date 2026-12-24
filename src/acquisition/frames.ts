@@ -90,7 +90,7 @@ function targetedDerivativeUnavailable(
 }
 
 function frameExtractorVersion(source: Pick<ResolvedSource, "kind">): string {
-  return source.kind === "local" ? "local-frame-extractor-v3" : "frame-extractor-v2";
+  return source.kind === "local" ? "local-frame-extractor-v3" : "frame-extractor-v3";
 }
 
 export function exactFrameRequestKey(

@@ -708,6 +708,7 @@ async function connect(
     ...inherited,
     URMA_DATA_DIR: dataDir,
     URMA_LOCAL_ROOTS: "",
+    URMA_STRUCTURED_OUTPUT: "1",
     URMA_DEBUG: "1",
     URMA_DEBUG_FILE: debugPath,
   };

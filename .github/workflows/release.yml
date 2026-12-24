@@ -691,10 +691,14 @@ jobs:
         run: |
           set -euo pipefail
           TAG="v${VERSION}"
+          # The CHANGELOG.md section for this version; a release candidate uses the version it leads to.
+          NOTES="$(awk -v version="${VERSION%%-*}" '/^## / { found = ($2 == version); next } found' CHANGELOG.md)"
           RELEASE_ARGS=(
             --verify-tag
             --title "Urma ${VERSION}"
-            --notes "Published ${PACKAGE_NAME}@${VERSION} with npm dist-tag ${DIST_TAG}."
+            --notes "${NOTES}
+
+            Published ${PACKAGE_NAME}@${VERSION} with npm dist-tag ${DIST_TAG}."
           )
           if [ "$RELEASE_TYPE" = "rc" ]; then
             RELEASE_ARGS+=(--prerelease)

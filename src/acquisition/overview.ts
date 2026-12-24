@@ -27,6 +27,8 @@ import { createPanel, RULER_STYLE_VERSION } from "./panel.js";
 import { StoryboardAcquirer } from "./storyboard.js";
 import type { RemoteOperationContext } from "../remote/operation-context.js";
 
+/** Part of the cache key; raise it when the same request would draw a different picture. */
+const OVERVIEW_RENDER_VERSION = "overview-v2";
 type OverviewSource = "native-storyboard" | "navigation-media";
 type OverviewScope = Readonly<{ startMs: number; endMs: number }>;
 export type OverviewResult = Readonly<{
@@ -278,7 +280,7 @@ export class OverviewAcquirer {
       source.revision,
       "overview",
       { startMs, endMs, count: OVERVIEW_CELL_COUNT, ...(rulers ? { rulers: true, rulerStyle: RULER_STYLE_VERSION } : {}) },
-      OVERVIEW_CONTRACT_ID,
+      OVERVIEW_RENDER_VERSION,
     );
     const cached = this.store.getArtifactByRequest(requestKey);
     if (cached) {

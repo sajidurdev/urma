@@ -88,7 +88,6 @@ export type SelectedFrameTimestamp = Readonly<{ pts: string; timeBase: string; p
 /** How far before the end a target may fall and still be served by the final frame. */
 const LAST_FRAME_WINDOW_MS = 1000;
 
-/** MPEG-TS packets are 188 bytes, each starting with the sync byte 0x47. */
 /**
  * MP4/MOV and Matroska/WebM carry an index FFmpeg seeks by exactly. MPEG-TS, MPEG-PS, FLV, AVI and
  * others can start decoding after the requested time, which silently returns a later frame.
@@ -146,18 +145,14 @@ export class Ffmpeg {
     });
     return result.stdout.toString("utf8").split(/\r?\n/, 1)[0] ?? "unknown";
   }
-  /**
-   * Start decoding no later than `atMs`. Where seeking cannot be trusted, keep a seek point only
-   * after checking that it really begins on a keyframe at or before the target.
-   */
-  private canToneMap(signal: AbortSignal | undefined): Promise<boolean> {
+  /** Shared between calls, so one call being cancelled must not decide the answer for another. */
+  private canToneMap(): Promise<boolean> {
     let support = toneMapSupport.get(this.config.ffmpeg);
     if (!support) {
       support = this.runner(this.config.ffmpeg, ["-hide_banner", "-filters"], {
         timeoutMs: 10_000,
         maxStdoutBytes: 512 * 1024,
         maxStderrBytes: 64 * 1024,
-        signal,
         debug: this.config.debug,
         label: "ffmpeg",
         diagnosticRole: "binary-version",
@@ -173,14 +168,14 @@ export class Ffmpeg {
     });
   }
 
-  private async hdrFilter(media: string, signal: AbortSignal | undefined): Promise<string> {
+  private async hdrFilter(media: string): Promise<string> {
     if (mediaInputKind(media) === "remote") return "";
     const info = await stat(media).catch(() => null);
     if (!info?.isFile()) return "";
     const key = `${media}\0${info.size}\0${info.mtimeMs}`;
     let transfer = hdrTransfers.get(key);
     if (!transfer) {
-      transfer = new Ffprobe(this.config).inspect(media, signal).then((probe) => {
+      transfer = new Ffprobe(this.config).inspect(media).then((probe) => {
         const streams = Array.isArray(probe.streams) ? probe.streams as Record<string, unknown>[] : [];
         const value = primaryVideoStream(streams)?.color_transfer;
         return value === "smpte2084" || value === "arib-std-b67" ? value : null;
@@ -190,7 +185,7 @@ export class Ffmpeg {
     try {
       const value = await transfer;
       // A build without these filters still returns the frame, just unmapped.
-      return value !== null && await this.canToneMap(signal) ? toneMap(value) : "";
+      return value !== null && await this.canToneMap() ? toneMap(value) : "";
     } catch {
       // Unreadable media fails properly in the decode that follows.
       hdrTransfers.delete(key);
@@ -198,6 +193,10 @@ export class Ffmpeg {
     }
   }
 
+  /**
+   * Start decoding no later than `atMs`. Where seeking cannot be trusted, keep a seek point only
+   * after checking that it really begins on a keyframe at or before the target.
+   */
   private async seekPlan(
     media: string,
     mediaInput: Awaited<ReturnType<typeof subprocessMediaInput>>,
@@ -248,7 +247,7 @@ export class Ffmpeg {
     await verifyRuntimeTool(this.config, "ffmpeg");
     await rm(output, { force: true });
     const mediaInput = await subprocessMediaInput(media, this.remoteContext);
-    const hdr = await this.hdrFilter(media, signal);
+    const hdr = await this.hdrFilter(media);
     // untilEnd keeps overwriting the output with each later frame, so the file ends up holding the last one.
     const run = async (seekMs: number, untilEnd: boolean) => {
       const seek = await this.seekPlan(media, mediaInput, seekMs, signal, this.config.limits.mediaTimeoutMs);
@@ -365,7 +364,7 @@ export class Ffmpeg {
         "-to", ((targetsMs.at(-1)! + 1000) / 1000).toFixed(9),
         "-i", mediaInput.input,
         "-map", "0:V:0",
-        "-vf", `select='${select}',${await this.hdrFilter(media, signal)}${SQUARE_PIXELS},showinfo`,
+        "-vf", `select='${select}',${await this.hdrFilter(media)}${SQUARE_PIXELS},showinfo`,
         "-frames:v", String(targetsMs.length),
         "-fps_mode", "passthrough",
         "-pix_fmt", "yuvj420p",
