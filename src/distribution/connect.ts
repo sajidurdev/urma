@@ -2,9 +2,11 @@ import { existsSync, readdirSync } from "node:fs";
 import { appendFile, mkdir, readFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import type { AgentType } from "add-mcp";
+import { UrmaError } from "../core/errors.js";
 
-export const connectCommand = (dataRoot?: string) =>
-  `npx -y urma-mcp@latest connect${dataRoot === undefined ? "" : ` --data-dir "${dataRoot}"`}`;
+const connectCommand = (app: string, dataRoot?: string) =>
+  `npx -y urma-mcp@latest connect ${app}${dataRoot === undefined ? "" : ` --data-dir "${dataRoot}"`}`;
 // Without --prefer-offline npx asks npm on every start, so no app could start Urma while npm is unreachable.
 // Running setup refreshes the copy npx keeps.
 const COMMAND = "npx", ARGS = ["-y", "--prefer-offline", "urma-mcp@latest"];
@@ -74,15 +76,33 @@ async function appendToCodex(file: string, env: Record<string, string> | undefin
 
 const list = (names: readonly string[]) => new Intl.ListFormat("en").format(names);
 
-/** Add Urma to the settings of every AI app on this computer that does not have it yet. */
-export async function connectApps(dataRoot: string | undefined): Promise<void> {
+/** Accept an app's id or its usual name: claude-code, "Claude Code", ClaudeCode. */
+export async function findApps(names: readonly string[]): Promise<AgentType[]> {
+  const { agents, detectGlobalAgents } = await loadApps();
+  const plain = (text: string) => text.toLowerCase().replace(/[^a-z0-9]/gu, "");
+  const ids = Object.keys(agents) as AgentType[];
+  const found = names.map((name) => ids.find((id) => [id, agents[id].displayName].some((known) => plain(known) === plain(name))));
+  const unknown = found.indexOf(undefined);
+  if (unknown >= 0) {
+    const here = await detectGlobalAgents();
+    throw new UrmaError("INVALID_SOURCE", `Unknown AI app ${JSON.stringify(names[unknown])}. Use one of: ${(here.length > 0 ? here : ids).join(", ")}`);
+  }
+  return [...new Set(found as AgentType[])];
+}
+
+/** Add Urma to the settings of the named AI apps. With none named, change nothing and say which are here. */
+export async function connectApps(names: readonly AgentType[], dataRoot: string | undefined): Promise<void> {
   const say = (text: string) => process.stdout.write(`${text}\n`);
   const { listInstalledServers, upsertServer } = await loadApps();
   const env = dataRoot === undefined ? undefined : { URMA_DATA_DIR: dataRoot };
-  const already: string[] = [], added: string[] = [];
-  for (const app of await listInstalledServers({ global: true })) {
+  const already: string[] = [], added: string[] = [], others: string[] = [];
+  for (const app of await listInstalledServers({ global: true, ...(names.length === 0 ? {} : { agents: [...names] }) })) {
     if (app.servers.some((server) => server.serverName === "urma")) {
       already.push(app.displayName);
+      continue;
+    }
+    if (names.length === 0) {
+      others.push(app.agentType);
       continue;
     }
     try {
@@ -93,10 +113,14 @@ export async function connectApps(dataRoot: string | undefined): Promise<void> {
       }
       added.push(app.displayName);
     } catch (error) {
+      process.exitCode = 1;
       say(`Could not connect ${app.displayName}: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
   if (already.length > 0) say(`Already connected: ${list(already)}`);
-  if (added.length > 0) say(`Connected: ${list(added)}\nRestart ${added.length === 1 ? "it" : "them"}, then ask about a video link.`);
-  else if (already.length === 0) say(`No AI app was connected. After installing one, run: ${connectCommand(dataRoot)}`);
+  if (added.length > 0) say(`Connected: ${list(added)}`);
+  const ready = [...already, ...added];
+  if (ready.length > 0) say(`Restart ${list(ready)}, then ask about a video link.`);
+  if (others.length > 0) say(`${already.length > 0 ? "Not connected" : "AI apps found"}: ${others.join(", ")}\nTo add Urma to one, name it: ${connectCommand(others[0]!, dataRoot)}`);
+  else if (ready.length === 0 && names.length === 0) say(`No AI app was found. After installing one, name it: ${connectCommand("codex", dataRoot)}`);
 }

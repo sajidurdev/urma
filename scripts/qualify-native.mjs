@@ -1162,7 +1162,7 @@ async function main() {
 
     const setupEnvironment = hermeticEnvironment(dataRoot, localRoot, xdgHome);
     const setupEntry = path.join(packageRoot, "dist", "src", "cli", "main.js");
-    const setupArgs = [setupEntry, "setup", "--no-connect"];
+    const setupArgs = [setupEntry, "setup"];
     if (process.platform !== "linux") setupArgs.push("--data-dir", dataRoot);
     const setupResult = await runLogged(report, resultDir, "packed-setup", process.execPath, setupArgs, { cwd: packageRoot, env: setupEnvironment, timeoutMs: 30 * 60_000 });
     requireSuccess(setupResult, "packed setup path");
