@@ -77,12 +77,10 @@ installation separately, validates a receipt and native tools, and runs an MCP
 smoke test before activation. An installation lock and atomic selector replacement
 protect selection; updates do not overwrite running generations.
 
-On a first installation from an interactive terminal, setup asks which AI apps to
-connect and adds an `urma` entry to the settings of those you choose.
-`npx -y urma-mcp@latest connect` asks again later. Urma uses the third-party
+Setup adds an `urma` entry only to the settings of the AI apps named in the command.
+With no app named it changes no app. Urma uses the third-party
 [add-mcp](https://www.npmjs.com/package/add-mcp) library, at a pinned version, to
-find apps and edit their settings. An existing `urma` entry is never replaced, and
-`setup --no-register` skips the question.
+find apps and edit their settings. An existing `urma` entry is never replaced.
 
 The launcher validates the selected generation, receipt, platform, Node runtime,
 and state compatibility. Native tools are checked against receipt hashes before

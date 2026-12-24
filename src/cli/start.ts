@@ -1,10 +1,12 @@
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import { promisify } from "node:util";
 import { readActive } from "../distribution/active.js";
 import { chooseDataRoot, distributionPaths, installationPath } from "../distribution/paths.js";
 import { startSetupRequiredServer } from "../mcp/setup-required.js";
+import { URMA_VERSION } from "../version.js";
 
 async function isFile(file: string): Promise<boolean> {
   return await stat(file).then((info) => info.isFile(), () => false);
@@ -31,6 +33,22 @@ function samePath(left: string, right: string): boolean {
   const normalize = (value: string) =>
     process.platform === "win32" ? path.resolve(value).toLowerCase() : path.resolve(value);
   return normalize(left) === normalize(right);
+}
+
+/** Whether this version is installed and passes its own checks. If not, setup installs it again. */
+export async function isInstalled(root: string): Promise<boolean> {
+  const launcher = path.join(root, "launcher-v1.mjs");
+  if (!await isFile(launcher)) return false;
+  const run = async (argument: string) => await promisify(execFile)(process.execPath, [launcher, argument], {
+    env: { ...process.env, URMA_DATA_DIR: root }, timeout: 60_000, windowsHide: true,
+  });
+  try {
+    if ((await run("--version")).stdout.trim() !== URMA_VERSION) return false;
+    await run("doctor");
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /**

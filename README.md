@@ -5,8 +5,8 @@
   <br /><br />
   <strong>Let your AI agent look inside videos.</strong>
   <br /><br />
-  <a href="#quick-start">Quick start</a>&nbsp;&nbsp;
   <a href="#example">Example</a>&nbsp;&nbsp;
+  <a href="#quick-start">Quick start</a>&nbsp;&nbsp;
   <a href="#architecture">Architecture</a>&nbsp;&nbsp;
   <a href="#configuration">Configuration</a>&nbsp;&nbsp;
   <a href="#supported-sources-and-limitations">Supported sources</a>
@@ -26,9 +26,16 @@ local files. Your agent interprets the evidence and answers your question.
 Urma exposes five tools. See the [tool reference](https://github.com/sajidurdev/urma/blob/main/docs/TOOLS.md)
 for their parameters, results, and evidence guarantees.
 
-<!-- Demo GIF: record it, save it as assets/urma-demo.gif, and replace this comment with
-![Urma finding a moment in a video](https://raw.githubusercontent.com/sajidurdev/urma/main/assets/urma-demo.gif)
--->
+## Example
+
+Give your connected agent a public software walkthrough URL, then ask:
+
+> Find where the presenter discusses dark mode. Is the setting enabled
+> on screen afterward? Check the captions and frames, and include timestamps.
+
+For a video with captions, the agent can open it with `inspect_video`, locate
+“dark mode” with `search_transcript`, and compare nearby images with `get_frames`.
+The answer can distinguish what the presenter said from what was visible.
 
 ## Quick start
 
@@ -42,45 +49,49 @@ You need:
 
 ### 1. Install
 
-In your terminal (no need to clone the repository):
+Run this in your terminal with your AI app's name at the end:
 
 ```sh
-npx -y urma-mcp@latest setup
+npx -y urma-mcp@latest setup codex
 ```
 
-Setup installs Urma, FFmpeg, ffprobe, and yt-dlp, then lists the AI apps it finds
-on your computer:
+Names include `claude-code`, `claude-desktop`, `codex`, `cursor`, `vscode`,
+`gemini-cli`, and `windsurf`. With no name, setup installs Urma and
+lists the apps it found.
 
-```text
-Which AI apps should use Urma?
+Or tell your AI agent: "Install Urma for yourself with
+`npx -y urma-mcp@latest setup` and your app's name."
 
-  1. Claude Code
-  2. Codex
-  3. Cursor
+The first run downloads about 200 MB and takes a minute or two. Only the app you name
+is changed. For another app, run it again with that name.
 
-Press Enter to connect all of them, type numbers such as 1 2, or type n to skip:
-```
+### 2. Restart and try it
 
-It can connect Claude Code, Claude Desktop, Codex, Cursor, VS Code, Gemini CLI,
-Windsurf, Zed, Devin, OpenCode, and others. Your other settings stay as they
-are. To connect another app later:
+Restart your AI app, then give it a public video URL and a question, such as the
+[example](#example). For a video on your computer, give its full path. If the
+app lists its tools, look for `inspect_video`, `search_transcript`, `read_transcript`,
+`get_overview`, and `get_frames`.
 
-```sh
-npx -y urma-mcp@latest connect
-```
+> [!NOTE]
+> Installing Urma lets your AI app open any video on this computer. Pictures and
+> captions from a video go to that app. You can [limit it to certain folders](#local-videos).
 
-<details>
-<summary>Connect an app by hand</summary>
+`@latest` selects the newest published npm release. See
+[GitHub Releases](https://github.com/sajidurdev/urma/releases) and
+[npm versions](https://www.npmjs.com/package/urma-mcp?activeTab=versions) for
+published versions.
 
-Every app runs the same command: `npx -y urma-mcp@latest`. Most take this entry
-in their MCP configuration:
+### Connect an app by hand
+
+Every app starts Urma the same way. Most take this entry in their MCP
+configuration. `--prefer-offline` lets Urma start when npm cannot be reached:
 
 ```json
 {
   "mcpServers": {
     "urma": {
       "command": "npx",
-      "args": ["-y", "urma-mcp@latest"]
+      "args": ["-y", "--prefer-offline", "urma-mcp@latest"]
     }
   }
 }
@@ -92,46 +103,21 @@ first start and long videos:
 ```toml
 [mcp_servers.urma]
 command = "npx"
-args = ["-y", "urma-mcp@latest"]
+args = ["-y", "--prefer-offline", "urma-mcp@latest"]
 startup_timeout_sec = 60
 tool_timeout_sec = 600
 ```
 
-In Claude Code you can use the plugin instead, which adds a skill that tells Claude
-how to use the tools. Skip Claude Code in the list above if you do:
-
-```text
-/plugin marketplace add sajidurdev/urma
-/plugin install urma@urma
-```
-
 ChatGPT on the web cannot start local servers, so it cannot use Urma.
 
-</details>
-
-### 2. Restart and try it
-
-Restart your client and check that it lists `inspect_video`,
-`search_transcript`, `read_transcript`, `get_overview`, and `get_frames`. Then
-give your agent a public video URL and a question, such as the
-[example](#example). For a video on your computer, give its full path.
-
-> [!NOTE]
-> Installing Urma lets your AI app open any video on this computer. Pictures and
-> captions from a video go to that app. You can [limit it to certain folders](#local-videos).
-
-If you connected a client before installing, Urma's tools reply with the setup
+If you connect an app before running setup, Urma's tools reply with the setup
 command until you run it.
-
-`@latest` selects the newest published npm release. See
-[GitHub Releases](https://github.com/sajidurdev/urma/releases) and
-[npm versions](https://www.npmjs.com/package/urma-mcp?activeTab=versions) for
-published versions.
 
 ### If an app cannot start `npx`
 
-Some desktop apps, especially on macOS, do not see the `PATH` your terminal
-uses. Setup prints an entry with absolute paths to use instead:
+Some desktop apps, especially on macOS, do not see the `PATH` your terminal uses.
+Give them full paths instead. `node -p process.execPath` prints the Node path, and
+the launcher is in the [installation directory](#storage-and-optional-settings):
 
 ```json
 {
@@ -148,11 +134,10 @@ uses. Setup prints an entry with absolute paths to use instead:
 ```
 
 On Windows, escape backslashes in JSON, for example
-`C:\\Users\\you\\AppData\\Local\\Urma`.
+`C:\\Users\\you\\AppData\\Local\\Urma`. Use the same Node that ran setup.
 
-Setup can also write that entry into a JSON file you name. It preserves
-unrelated entries and updates Urma's command, arguments, and
-`env.URMA_DATA_DIR`:
+Setup can also write this entry into a JSON file you name. It preserves unrelated
+entries and updates Urma's command, arguments, and `env.URMA_DATA_DIR`:
 
 ```sh
 npx -y urma-mcp@latest setup --client generic --config "/absolute/path/to/mcp.json"
@@ -160,17 +145,6 @@ npx -y urma-mcp@latest setup --client generic --config "/absolute/path/to/mcp.js
 
 A registration failure is reported separately from installation; a healthy
 runtime can still be connected manually.
-
-## Example
-
-Give your connected agent a public software walkthrough URL, then ask:
-
-> Find where the presenter discusses dark mode. Is the setting enabled
-> on screen afterward? Check the captions and frames, and include timestamps.
-
-For a video with captions, the agent can open it with `inspect_video`, locate
-“dark mode” with `search_transcript`, and compare nearby images with `get_frames`.
-The answer can distinguish what the presenter said from what was visible.
 
 ## Architecture
 
@@ -192,9 +166,8 @@ video or audio, even if they are renamed. Network paths are blocked.
 
 To limit Urma to certain folders, add `URMA_LOCAL_ROOTS` with their absolute paths.
 Set it to an empty value to turn local videos off. Separate multiple paths with `;` on
-Windows or `:` on macOS/Linux. The Claude Code plugin has no `env` entry to
-edit, so to use this setting add Urma from the [app list](#1-install) instead.
-Merge this macOS/Linux example into `env`, creating it if the entry has none:
+Windows or `:` on macOS/Linux. Merge this macOS/Linux example into `env`, creating it
+if the entry has none:
 
 ```json
 {
@@ -224,7 +197,7 @@ To choose another directory, set `URMA_DATA_DIR` or run:
 npx -y urma-mcp@latest setup --data-dir "/absolute/path/to/Urma"
 ```
 
-Use the same directory in your MCP configuration. It must be
+Setup adds that directory to the apps you name. If you connect one by hand, set `URMA_DATA_DIR` in its `env`. The directory must be
 user-owned and local; network and UNC installation directories are unsupported.
 
 - `URMA_ALLOW_UNC=1` or `true` permits UNC video inputs within allowed roots.
@@ -288,18 +261,14 @@ sent to a model service. Urma is intended for one trusted local user; see the
 
 ## Updates and troubleshooting
 
-Run setup again to update Urma, then restart your MCP client. Updating does not
-change client configurations. Running servers keep their selected version; a
-failed update leaves the previous installation selected. Server startup does not
-download tools or switch versions. With the `npx` entry, npm may fetch the newest
-`urma-mcp` package, which only hands over to the installed version.
+Run setup again to update Urma, then restart your MCP client. Running servers
+keep their selected version; a failed update leaves the previous installation
+selected. Starting Urma does not download tools or check for updates.
 
-If the client does not list Urma, check its configuration location and that it
-can start `npx`, or switch to the
-[absolute-path entry](#if-a-client-cannot-start-npx). Use the paths printed by
-setup to check the installed version or run `doctor`. For a custom data
-directory, set `URMA_DATA_DIR` first, and use the same environment settings as
-your MCP client.
+If the client does not list Urma, restart it and check its `urma` entry. Use the
+Node and launcher paths [described above](#if-an-app-cannot-start-npx) to check the
+installed version or run `doctor`. For a custom data directory, set `URMA_DATA_DIR` first,
+and use the same environment settings as your MCP client.
 
 In a macOS or Linux shell, replace the paths and run:
 

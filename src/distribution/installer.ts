@@ -71,8 +71,6 @@ export type SetupOptions = Readonly<{
   onPhase?: (phase: SetupPhase) => Promise<void> | void;
   client?: "generic" | undefined;
   clientConfig?: string | undefined;
-  /** Told before each download, so setup is not silent for minutes. */
-  onDownload?: (tool: string, bytes: number) => void;
   minimumFreeBytes?: number | undefined;
 }>;
 
@@ -175,7 +173,6 @@ async function materializeTools(
     let archive = downloaded.get(key);
     if (archive === undefined) {
       archive = path.join(work, `archive-${keyToken}-${artifact.archiveSha256}.${artifact.archiveFormat === "tar.xz" ? "tar.xz" : "zip"}`);
-      options.onDownload?.(artifact.kind === "ytdlp" ? "yt-dlp" : artifact.kind, artifact.archiveBytes);
       if (options.downloadArtifact === undefined) await downloadAndVerifyArtifact(artifact, archive);
       else await options.downloadArtifact(artifact, archive);
       await validateArchiveFile(artifact, archive);

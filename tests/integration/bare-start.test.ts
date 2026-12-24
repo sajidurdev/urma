@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { access, mkdtemp, rm } from "node:fs/promises";
+import { access, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -7,7 +7,9 @@ import { Client, InMemoryTransport } from "@modelcontextprotocol/client";
 import { getDefaultEnvironment, StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 import { openUrma } from "../../src/app.js";
 import { loadConfig } from "../../src/config.js";
+import { isInstalled } from "../../src/cli/start.js";
 import { buildMcpServer } from "../../src/mcp/server.js";
+import { URMA_VERSION } from "../../src/version.js";
 
 async function connectInMemory(directory: string): Promise<string[]> {
   const app = await openUrma(loadConfig({ ...process.env, URMA_DATA_DIR: directory }));
@@ -44,4 +46,19 @@ test("a bare start without an installation explains setup through every tool", a
   } finally {
     await client.close();
   }
+});
+
+test("setup only skips the download when this version is installed and healthy", async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "urma installed "));
+  t.after(async () => await rm(root, { recursive: true, force: true }));
+  const launcher = async (version: string, doctor: number) => await writeFile(path.join(root, "launcher-v1.mjs"),
+    `if (process.env.URMA_DATA_DIR !== ${JSON.stringify(root)}) process.exit(9);
+if (process.argv[2] === "doctor") process.exit(${doctor}); console.log(${JSON.stringify(version)});`);
+  assert.equal(await isInstalled(root), false, "nothing installed");
+  await launcher(URMA_VERSION, 0);
+  assert.equal(await isInstalled(root), true);
+  await launcher(URMA_VERSION, 1);
+  assert.equal(await isInstalled(root), false, "damaged");
+  await launcher("0.0.1", 0);
+  assert.equal(await isInstalled(root), false, "another version");
 });
