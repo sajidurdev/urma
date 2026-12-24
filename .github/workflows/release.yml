@@ -257,7 +257,7 @@ jobs:
           for (const key of Object.keys(environment)) {
             if (key.startsWith("URMA_RUNTIME_")) delete environment[key];
           }
-          execFileSync(process.execPath, [cli, "setup", "--data-dir", dataRoot], {
+          execFileSync(process.execPath, [cli, "setup", "--no-connect", "--data-dir", dataRoot], {
             stdio: "inherit",
             env: environment,
           });

@@ -55,26 +55,26 @@ Run this in your terminal. You don't need to clone the repository.
 npx -y urma-mcp@latest setup
 ```
 
-Setup downloads Urma, FFmpeg, ffprobe, and yt-dlp (about 200 MB), then lists the
-AI apps it finds on your computer:
+Or ask your AI agent to run it for you. It takes a minute or two: it downloads
+Urma, FFmpeg, ffprobe, and yt-dlp (about 200 MB), then adds Urma to the AI apps on
+your computer:
 
 ```text
-Which AI apps should use Urma?
-
-  1. Claude Code
-  2. Codex
-  3. Cursor
-
-Press Enter to connect all of them, type numbers such as 1 2, or type n to skip:
+Connected: Claude Code, Codex, and Cursor
+Restart them, then ask about a video link.
 ```
 
-It can connect Claude Code, Claude Desktop, Codex, Cursor, VS Code, Gemini CLI,
-Windsurf, Zed, Devin, OpenCode, and others. Your other settings stay as they are.
-To connect another app later:
+It finds Claude Code, Claude Desktop, Codex, Cursor, VS Code, Gemini CLI, Windsurf,
+Zed, Devin, OpenCode, and others. Your other settings stay as they are. To stop using
+Urma in an app, remove `urma` from its MCP settings; updates will not add it back.
+
+Installed a new AI app later? Connect it with:
 
 ```sh
 npx -y urma-mcp@latest connect
 ```
+
+To install without connecting any app, add `--no-connect` to setup.
 
 ### 2. Restart and try it
 

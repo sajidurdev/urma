@@ -6,7 +6,7 @@ import { URMA_SERVER_ICONS } from "./logo.js";
 import { framesInput, inspectInput, overviewInput, readInput, searchInput } from "./schemas.js";
 
 const SETUP_MESSAGE =
-  "Urma needs a one-time setup on this computer that downloads FFmpeg and yt-dlp. If you can run commands, ask the user and then run `npx -y urma-mcp@latest setup`; otherwise ask them to run it in a terminal. Then restart or reconnect this MCP client.";
+  "Urma needs a one-time setup on this computer. It downloads FFmpeg and yt-dlp (about 200 MB) and adds Urma to the AI apps installed here. If you can run commands, ask the user and then run `npx -y urma-mcp@latest setup`; otherwise ask them to run it in a terminal. Then restart or reconnect this MCP client.";
 
 const TOOLS: ReadonlyArray<readonly [string, z.ZodType]> = [
   ["inspect_video", inspectInput],

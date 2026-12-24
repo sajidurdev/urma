@@ -2,8 +2,6 @@ import { existsSync, readdirSync } from "node:fs";
 import { appendFile, mkdir, readFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { createInterface } from "node:readline/promises";
-import type { Readable, Writable } from "node:stream";
 
 export const connectCommand = (dataRoot?: string) =>
   `npx -y urma-mcp@latest connect${dataRoot === undefined ? "" : ` --data-dir "${dataRoot}"`}`;
@@ -74,71 +72,31 @@ async function appendToCodex(file: string, env: Record<string, string> | undefin
   return true;
 }
 
-/** Positions chosen from `count` listed apps, or null when the answer makes no sense. */
-export function parseChoice(answer: string, count: number): number[] | null {
-  const text = answer.trim().toLowerCase();
-  if (text === "" || text === "y" || text === "yes" || text === "all") return Array.from({ length: count }, (_, index) => index);
-  if (text === "n" || text === "no") return [];
-  const numbers = text.split(/[\s,]+/u).filter(Boolean).map(Number);
-  return numbers.length > 0 && numbers.every((value) => Number.isInteger(value) && value >= 1 && value <= count)
-    ? [...new Set(numbers)].map((value) => value - 1)
-    : null;
-}
-
 const list = (names: readonly string[]) => new Intl.ListFormat("en").format(names);
 
-/** Ask which of the AI apps on this computer should use Urma, then add it to their settings. */
-export async function connectApps(
-  dataRoot: string | undefined,
-  input: Readable = process.stdin,
-  output: Writable = process.stdout,
-): Promise<void> {
-  const say = (text: string) => output.write(`${text}\n`);
+/** Add Urma to the settings of every AI app on this computer that does not have it yet. */
+export async function connectApps(dataRoot: string | undefined): Promise<void> {
+  const say = (text: string) => process.stdout.write(`${text}\n`);
   const { listInstalledServers, upsertServer } = await loadApps();
-  const found = await listInstalledServers({ global: true });
-  const connected = found.filter((app) => app.servers.some((server) => server.serverName === "urma"));
-  const unreadable = found.filter((app) => app.error !== undefined);
-  const open = found.filter((app) => !connected.includes(app) && !unreadable.includes(app));
-
-  say("");
-  if (connected.length > 0) say(`Already connected: ${list(connected.map((app) => app.displayName))}`);
-  for (const app of unreadable) say(`Skipped ${app.displayName}: its settings file has a mistake in it (${app.configPath})`);
-  if (open.length === 0) {
-    if (found.length === 0) say("No supported AI app was found on this computer.");
-    say(`After you install another AI app, run: ${connectCommand(dataRoot)}`);
-    return;
-  }
-  say("Which AI apps should use Urma?\n");
-  for (const [index, app] of open.entries()) say(`  ${index + 1}. ${app.displayName}`);
-  say("");
-
-  const prompt = createInterface({ input, output });
-  const closed = new Promise<string>((resolve) => prompt.once("close", () => resolve("n")));
-  let chosen: number[] | null = null;
-  try {
-    while (chosen === null) {
-      const question = open.length === 1 ? "Press Enter to connect it, or type n to skip: "
-        : "Press Enter to connect all of them, type numbers such as 1 2, or type n to skip: ";
-      chosen = parseChoice(await Promise.race([prompt.question(question).catch(() => "n"), closed]), open.length);
-    }
-  } finally {
-    prompt.close();
-  }
-  say("");
-
   const env = dataRoot === undefined ? undefined : { URMA_DATA_DIR: dataRoot };
-  const done: string[] = [];
-  for (const app of chosen.map((index) => open[index]!)) {
+  const already: string[] = [], added: string[] = [];
+  for (const app of await listInstalledServers({ global: true })) {
+    if (app.servers.some((server) => server.serverName === "urma")) {
+      already.push(app.displayName);
+      continue;
+    }
     try {
+      if (app.error !== undefined) throw new Error(`its settings file has a mistake in it (${app.configPath})`);
       if (app.agentType !== "codex" || !await appendToCodex(app.configPath, env)) {
         const result = upsertServer(app.agentType, "urma", { command: COMMAND, args: ARGS, ...(env === undefined ? {} : { env }) });
         if (!result.success) throw new Error(result.error?.replaceAll("add-mcp", "Urma") ?? "unknown error");
       }
-      done.push(app.displayName);
+      added.push(app.displayName);
     } catch (error) {
       say(`Could not connect ${app.displayName}: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
-  if (done.length > 0) say(`Connected ${list(done)}. Restart ${done.length === 1 ? "it" : "them"}, then ask about a video link.`);
-  if (done.length < open.length) say(`To connect more apps later, run: ${connectCommand(dataRoot)}`);
+  if (already.length > 0) say(`Already connected: ${list(already)}`);
+  if (added.length > 0) say(`Connected: ${list(added)}\nRestart ${added.length === 1 ? "it" : "them"}, then ask about a video link.`);
+  else if (already.length === 0) say(`No AI app was connected. After installing one, run: ${connectCommand(dataRoot)}`);
 }
