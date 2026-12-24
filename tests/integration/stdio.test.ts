@@ -503,7 +503,7 @@ test("packaged CLI exposes only MCP stdio, doctor, and version", async () => {
     assert.equal(result.stdout, "");
     assert.equal(
       stderr,
-      "Usage: urma [setup [APP...] [--data-dir PATH] [--client generic --config PATH] | connect [APP...] [--data-dir PATH] | doctor | --version | -v]\n",
+      "Usage: urma [setup [APP...] [--data-dir PATH] [--client generic --config PATH] | doctor | --version | -v]\n",
     );
   }
 });

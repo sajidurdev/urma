@@ -46,7 +46,7 @@ test("named apps are connected and keep their other settings", async (t) => {
   await write(".codex/config.toml", codex);
   // An id or the usual name, in any case
   const text = await connect(["claude-code", "Codex", "cursor", "CODEX"]);
-  assert.equal(text, "Connected: Claude Code, Codex, and Cursor\nRestart Claude Code, Codex, and Cursor, then ask about a video link.\n");
+  assert.equal(text, "Connected: Claude Code, Codex, and Cursor. Restart them, then ask about a video link.\n");
   assert.deepEqual(JSON.parse(await read(".claude.json")), { theme: "dark", mcpServers: { other: { command: "keep" }, urma: ENTRY } });
   assert.match(await read(".cursor/mcp.json"), /\/\/ my note[\s\S]*"urma"/u);
   assert.equal(await read(".codex/config.toml"), `${codex}
@@ -59,7 +59,7 @@ tool_timeout_sec = 600
 `);
   // Running it again finds the entries, so nothing is written twice
   const before = await read(".codex/config.toml");
-  assert.match(await connect(["codex"]), /^Already connected: Codex\nRestart Codex/u);
+  assert.match(await connect(["codex"]), /^Connected: Codex\. Restart it/u);
   assert.equal(await read(".codex/config.toml"), before);
 });
 
@@ -67,11 +67,11 @@ test("apps that were not named are never changed", async (t) => {
   const { write, read, connect } = await user(t);
   await write(".claude.json", "{}");
   await write(".cursor/mcp.json", "{}");
-  assert.equal(await connect([]), "AI apps found: claude-code, cursor\nTo add Urma to one, name it: npx -y urma-mcp@latest connect claude-code\n");
+  assert.equal(await connect([]), "Not connected: claude-code, cursor\nTo connect an AI app, name it: npx -y urma-mcp@latest setup claude-code\n");
   assert.equal(await read(".claude.json") + await read(".cursor/mcp.json"), "{}{}");
-  assert.equal(await connect(["cursor"]), "Connected: Cursor\nRestart Cursor, then ask about a video link.\n");
+  assert.equal(await connect(["cursor"]), "Connected: Cursor. Restart it, then ask about a video link.\n");
   assert.equal(await read(".claude.json"), "{}");
-  assert.match(await connect([], { dataRoot: "/a b" }), /Already connected: Cursor\n[^\n]+\nNot connected: claude-code\n.* connect claude-code --data-dir "\/a b"\n$/u);
+  assert.match(await connect([], { dataRoot: "/a b" }), /Connected: Cursor\.[^\n]+\nNot connected: claude-code\n.* setup claude-code --data-dir "\/a b"\n$/u);
   assert.match(await connect(["cursr"], { exit: 1 }), /Unknown AI app "cursr"\. Use one of: claude-code, cursor/u);
 });
 
@@ -81,14 +81,14 @@ test("an entry the user already has is never changed", async (t) => {
   await write(".cursor/mcp.json", own);
   await write(".claude.json", "{}");
   const dataRoot = path.join("C:", "My videos", "Urma");
-  assert.equal(await connect(["cursor", "claude-code"], { dataRoot }), "Already connected: Cursor\nConnected: Claude Code\nRestart Cursor and Claude Code, then ask about a video link.\n");
+  assert.equal(await connect(["cursor", "claude-code"], { dataRoot }), "Connected: Cursor and Claude Code. Restart them, then ask about a video link.\n");
   assert.equal(await read(".cursor/mcp.json"), own);
   assert.deepEqual(JSON.parse(await read(".claude.json")).mcpServers.urma, { ...ENTRY, env: { URMA_DATA_DIR: dataRoot } });
 });
 
 test("with no app found nothing is written, and a damaged settings file is left alone", async (t) => {
   const { home, write, read, connect } = await user(t);
-  assert.match(await connect([]), /No AI app was found\. After installing one, name it: npx -y urma-mcp@latest connect/u);
+  assert.match(await connect([]), /^To connect an AI app, name it: npx -y urma-mcp@latest setup codex\n$/u);
   await assert.rejects(readFile(path.join(home, ".cursor", "mcp.json")));
   await write(".cursor/mcp.json", '{"mcpServers": {');
   assert.match(await connect(["cursor"], { exit: 1 }), /Could not connect Cursor: .* Urma left the file unchanged/u);
@@ -105,7 +105,7 @@ test("Codex settings that list servers inline are rewritten instead of broken", 
   const text = await read(".codex/config.toml");
   assert.match(text, /keep/u);
   assert.match(text, /urma-mcp@latest/u);
-  assert.match(await connect(["codex"]), /Already connected: Codex/u, "the file still parses");
+  assert.match(await connect(["codex"]), /^Connected: Codex/u, "the file still parses");
 });
 
 test("entries go to the file each app really reads", async (t) => {

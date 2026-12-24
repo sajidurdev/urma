@@ -185,9 +185,7 @@ test("updates keep every installation that rollback or recover can select and cl
   const fixture = makeFixtureManifest();
   t.after(async () => await rm(parent, { recursive: true, force: true }));
   const paths = distributionPaths(root);
-  const downloads: string[] = [];
-  await setup(setupOptions(root, fixture, { onDownload: (tool) => { downloads.push(tool); } }));
-  assert(downloads.includes("ffmpeg") && downloads.includes("yt-dlp"), `setup names what it downloads: ${downloads}`);
+  await setup(setupOptions(root, fixture));
   // A run that was interrupted, and a file someone else put there
   await mkdir(path.join(paths.staging, "install-interrupted"));
   await writeFile(path.join(paths.installs, "notes.txt"), "mine");

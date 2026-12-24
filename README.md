@@ -49,39 +49,21 @@ You need:
 
 ### 1. Install
 
-Run this in your terminal with the name of your AI app at the end. You don't need to
-clone the repository.
+Run this in your terminal with your AI app's name at the end:
 
 ```sh
-npx -y urma-mcp@latest setup claude-code
+npx -y urma-mcp@latest setup codex
 ```
 
-| Your app | Name to use |
-| --- | --- |
-| Claude Code | `claude-code` |
-| Claude Desktop | `claude-desktop` |
-| Codex | `codex` |
-| Cursor | `cursor` |
-| VS Code | `vscode` |
-| Gemini CLI | `gemini-cli` |
-| Windsurf | `windsurf` |
-
-Name several apps to connect them together, such as `setup codex cursor`. Leave the
-name out to install Urma without changing any app; setup then lists the apps it
-found, including others such as Zed, Devin, and OpenCode.
+Names include `claude-code`, `claude-desktop`, `codex`, `cursor`, `vscode`,
+`gemini-cli`, and `windsurf`. With no name, setup installs Urma and
+lists the apps it found.
 
 Or tell your AI agent: "Install Urma for yourself with
-`npx -y urma-mcp@latest setup` and your app's name at the end."
+`npx -y urma-mcp@latest setup` and your app's name."
 
-It takes a minute or two to download Urma, FFmpeg, ffprobe, and yt-dlp (about
-200 MB). Only the apps you name are changed, and their other settings stay as they
-are. To connect another app later:
-
-```sh
-npx -y urma-mcp@latest connect cursor
-```
-
-To stop using Urma in an app, remove `urma` from its MCP settings.
+The first run downloads about 200 MB and takes a minute or two. Only the app you name
+is changed. For another app, run it again with that name.
 
 ### 2. Restart and try it
 
@@ -207,8 +189,7 @@ To choose another directory, set `URMA_DATA_DIR` or run:
 npx -y urma-mcp@latest setup --data-dir "/absolute/path/to/Urma"
 ```
 
-Setup and `connect --data-dir` add that directory to the apps they connect. If you
-connect one by hand, set `URMA_DATA_DIR` in its `env`. The directory must be
+Setup adds that directory to the apps you name. If you connect one by hand, set `URMA_DATA_DIR` in its `env`. The directory must be
 user-owned and local; network and UNC installation directories are unsupported.
 
 - `URMA_ALLOW_UNC=1` or `true` permits UNC video inputs within allowed roots.
