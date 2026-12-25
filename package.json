@@ -11,7 +11,7 @@
   "bugs": {
     "url": "https://github.com/sajidurdev/urma/issues"
   },
-  "keywords": ["mcp", "model-context-protocol", "video", "captions", "transcript", "ffmpeg", "yt-dlp"],
+  "keywords": ["mcp", "mcp-server", "model-context-protocol", "claude", "claude-code", "codex", "ai-agents", "video", "captions", "transcript", "ffmpeg", "yt-dlp"],
   "license": "Apache-2.0",
   "type": "module",
   "bin": {
@@ -38,6 +38,7 @@
   },
   "packageManager": "pnpm@12.23.0",
   "dependencies": {
+    "add-mcp": "2.8.0",
     "@modelcontextprotocol/server": "2.4.0",
     "lzma-wasm": "1.0.7",
     "zod": "4.6.7"

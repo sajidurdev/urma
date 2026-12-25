@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { copyFile, lstat, mkdir, readdir, rename, rm, stat, statfs, writeFile } from "node:fs/promises";
+import { copyFile, lstat, mkdir, readdir, rm, stat, statfs, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { UrmaError } from "../core/errors.js";
 import { loadConfig } from "../config.js";
@@ -11,6 +11,7 @@ import {
   commitActive,
   nextGenerationNumber,
   readActive,
+  readActiveBackup,
   selectionForUpdate,
   type ActiveSelection,
 } from "./active.js";
@@ -36,6 +37,7 @@ import {
 } from "./paths.js";
 import { detectTargetPlatform, nodeVersionIsSupported, type TargetPlatform } from "./platform.js";
 import { persistedRuntimeMcpSmoke, qualifyNativeTools, type QualificationContext, type QualificationResult } from "./qualification.js";
+import { rename } from "./rename.js";
 import { writeReceipt, type InstallationReceipt } from "./receipt.js";
 import { copyNpmRuntime, hashNodeExecutable, type CopiedRuntime } from "./runtime.js";
 import { notRequestedHostRegistration, registerGenericMcpHost, type HostRegistrationResult } from "./host-registration.js";
@@ -277,12 +279,7 @@ async function copyLauncher(packageRoot: string, paths: DistributionPaths): Prom
   const next = path.join(paths.root, "launcher-v1.mjs.next");
   await rm(next, { force: true });
   await copyFile(source, next);
-  await renameLauncher(next, paths.launcher);
-}
-
-async function renameLauncher(next: string, destination: string): Promise<void> {
-  const { rename } = await import("node:fs/promises");
-  await rename(next, destination);
+  await rename(next, paths.launcher);
 }
 
 async function finalLocationLaunchCheck(
@@ -368,6 +365,24 @@ function hostFailure(error: unknown): HostRegistrationResult {
   return { requested: true, status: "failure", detail: errorMessage(error) };
 }
 
+/** Call only while holding the installation lock: anything still staged belongs to a run that never finished. */
+async function removeAbandonedStaging(paths: DistributionPaths): Promise<void> {
+  for (const name of await readdir(paths.staging)) {
+    if (name.startsWith("install-")) await rm(path.join(paths.staging, name), { recursive: true, force: true });
+  }
+}
+
+/** Keep every generation that start, rollback or recover can still select; remove the rest. */
+async function pruneOldGenerations(paths: DistributionPaths): Promise<void> {
+  const selections = [await readActive(paths), await readActiveBackup(paths)];
+  const keep = new Set(selections.flatMap((selection) => selection ? [selection.active, selection.previous] : []));
+  for (const name of await readdir(paths.installs)) {
+    if (name.startsWith("install-") && !keep.has(name)) {
+      await rm(path.join(paths.installs, name), { recursive: true, force: true });
+    }
+  }
+}
+
 export async function setup(options: SetupOptions = {}): Promise<SetupResult> {
   const nodeExecutable = path.resolve(options.nodeExecutable ?? process.execPath);
   if (!path.isAbsolute(nodeExecutable) || nodeExecutable.includes("\0")) throw new UrmaError("SETUP_FAILED", "Setup requires an absolute existing Node executable");
@@ -396,6 +411,7 @@ export async function setup(options: SetupOptions = {}): Promise<SetupResult> {
   let committed = false;
   try {
     await ensureDistributionLayout(paths);
+    await removeAbandonedStaging(paths).catch(() => undefined);
     await preflightDisk(root, options.minimumFreeBytes ?? DEFAULT_MIN_FREE_BYTES);
     let current: ActiveSelection | null = null;
     let selectorCorrupt = false;
@@ -475,6 +491,8 @@ export async function setup(options: SetupOptions = {}): Promise<SetupResult> {
     const selection = selectionForUpdate(current, installId);
     await commitActive(paths, selection, { preserveBackup: !selectorCorrupt });
     committed = true;
+    // Best effort: a file still in use (Windows) must not fail a finished install.
+    await pruneOldGenerations(paths).catch(() => undefined);
     await phase(options, "active-committed");
     let hostRegistration = notRequestedHostRegistration();
     if (options.client === "generic") {

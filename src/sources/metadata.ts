@@ -1,4 +1,5 @@
 import path from "node:path";
+import { isMovingPicture, primaryVideoStream } from "../core/video-stream.js";
 import { readdir } from "node:fs/promises";
 import type { UrmaConfig } from "../config.js";
 import { normalizeError, UrmaError } from "../core/errors.js";
@@ -25,6 +26,7 @@ import {
   localSnapshotForBundle,
   localSnapshotRevision,
   pinLocalBundle,
+  readPinnedVideo,
   resolveLocalBundle,
   type PinnedLocalBundle,
 } from "./local.js";
@@ -603,11 +605,12 @@ export async function inspectLocal(
   const revision = localSnapshotRevision(pinned);
   let probe: Record<string, unknown>;
   try {
-    probe = await new Ffprobe(config).inspect(pinned.video.absolutePath, signal);
+    probe = await readPinnedVideo(pinned, (file) => new Ffprobe(config).inspect(file, signal));
   } catch (error) {
     const normalized = normalizeError(error);
     if (
       normalized.code === "CANCELLED" ||
+      String(normalized.detail.reason).startsWith("local-file-") ||
       normalized.code === "REQUIRED_BINARY_MISSING" ||
       normalized.code === "REQUIRED_BINARY_UNSUPPORTED"
     ) {
@@ -623,10 +626,10 @@ export async function inspectLocal(
   const streams = Array.isArray(probe.streams)
     ? probe.streams.filter(record)
     : [];
-  const videoStream = streams.find((stream) => stream.codec_type === "video");
+  const videoStream = primaryVideoStream(streams);
   const videoTiming = videoStream === undefined
     ? null
-    : parseVideoStreamCoverage(videoStream, format.start_time);
+    : parseVideoStreamCoverage(videoStream, format.start_time, format.duration);
   const validatedTimeline = (() => {
     try {
       return validateProgressiveProbe(probe, "container");
@@ -649,7 +652,7 @@ export async function inspectLocal(
       width: number(stream.width),
       height: number(stream.height),
       fps: null,
-      videoCodec: stream.codec_type === "video" ? text(stream.codec_name) : "none",
+      videoCodec: isMovingPicture(stream) ? text(stream.codec_name) : "none",
       audioCodec: stream.codec_type === "audio" ? text(stream.codec_name) : "none",
       estimatedBytes: null,
       rows: null,

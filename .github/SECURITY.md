@@ -29,10 +29,21 @@ or backports to older versions.
 
 ### Local files and storage
 
-Local input is disabled until `URMA_LOCAL_ROOTS` is configured. Videos and caption
-sidecars must be regular files within allowed roots. Urma resolves symlinks and
-junctions and checks their final locations. Selected local video and caption
-bytes are pinned to the snapshot. Public source references omit canonical paths.
+By default, a client can open any local video that the user's account can read,
+including clients whose own file access is narrower. An agent misled by untrusted
+content could therefore open a video whose path it knows. Set `URMA_LOCAL_ROOTS` to
+limit Urma to chosen folders, or to an empty value to turn local input off.
+
+Urma opens only regular files that ffprobe reads as media with a duration. It does not
+list folders, follow playlists, change originals, or copy videos. It keeps nothing from a
+file it refuses; captions and frames already returned stay in the cache. Urma resolves symlinks and junctions and
+checks their final locations. With chosen folders, videos and caption sidecars must be
+inside them; otherwise a linked sidecar that leaves the video's folder is ignored. These
+rules are checked again before every read, so tightening `URMA_LOCAL_ROOTS` also stops
+videos opened earlier. A snapshot records a video's size, modified time, and a hash of
+sampled content, and output is discarded if they differ before or after a read. A
+deliberate edit outside the samples that keeps the size and restores the modified time is
+not detected. Caption file bytes are pinned to the snapshot. Public source references omit canonical paths.
 
 UNC source inputs additionally require `URMA_ALLOW_UNC=1` or `true`. Installation
 and persistent storage must remain on a user-owned local filesystem. On macOS
@@ -66,6 +77,11 @@ installation separately, validates a receipt and native tools, and runs an MCP
 smoke test before activation. An installation lock and atomic selector replacement
 protect selection; updates do not overwrite running generations.
 
+Setup adds an `urma` entry only to the settings of the AI apps named in the command.
+With no app named it changes no app. Urma uses the third-party
+[add-mcp](https://www.npmjs.com/package/add-mcp) library, at a pinned version, to
+find apps and edit their settings. An existing `urma` entry is never replaced.
+
 The launcher validates the selected generation, receipt, platform, Node runtime,
 and state compatibility. Native tools are checked against receipt hashes before
 first use in a process; failures do not fall back to executables on `PATH`.
@@ -81,7 +97,7 @@ Remote FFmpeg/ffprobe inputs use the validated proxy and a restricted protocol
 list. Local inputs use a read-only file descriptor with an `fd`-only protocol
 list, preventing nested local-manifest file or network references through those
 wrappers. Embedded subtitle extraction reads only the selected supported text
-stream from pinned video bytes; it does not decode audio or video.
+stream from the checked video file; it does not decode audio or video.
 
 ### Limits and cached evidence
 

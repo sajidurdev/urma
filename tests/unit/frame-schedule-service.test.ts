@@ -130,14 +130,8 @@ async function fixture(
         ? {}
         : {
           localSnapshot: {
-            version: "local-snapshot-v1",
-            video: {
-              artifactId: `urma:artifact:sha256:${"0".repeat(64)}`,
-              sha256: "0".repeat(64),
-              byteSize: 1,
-              blobPath: path.join("00", "00", "0".repeat(64)),
-              extension: null,
-            },
+            version: "local-snapshot-v2",
+            video: { size: 1, mtimeNs: "0", sample: "0".repeat(64) },
             caption: null,
           },
         },

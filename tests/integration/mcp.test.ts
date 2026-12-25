@@ -53,6 +53,7 @@ function sha256(value: unknown): string {
 test("debug-disabled MCP responses skip diagnostic content serialization", async (t) => {
   const data = await fixture();
   const app = await openUrma(loadConfig({
+    URMA_STRUCTURED_OUTPUT: "1",
     URMA_DATA_DIR: path.join(data.directory, "data"),
     URMA_LOCAL_ROOTS: data.directory,
   }));
@@ -105,6 +106,7 @@ test("MCP v2 exposes exactly five bounded tools and investigation-scoped artifac
   const data = await fixture();
   const app = await openUrma(
     loadConfig({
+    URMA_STRUCTURED_OUTPUT: "1",
       URMA_DATA_DIR: path.join(data.directory, "data"),
       URMA_LOCAL_ROOTS: data.directory,
     }),
@@ -167,7 +169,7 @@ test("MCP v2 exposes exactly five bounded tools and investigation-scoped artifac
     ],
     get_frames: [
       "ceebb1ae5f3f3b431374bec44df3e06e57be6c478f75f6b0c99f3a319e2c4a22",
-      "4ca728905487271c2db0d1bed257c8174a244623e9bc5b547e29fd9c8186b21b",
+      "b31d155929373419c8ac355d8474e9467b3d4c3666ea70c19defbc6fc16666ea",
     ],
   } as const;
   for (const tool of tools.tools) {

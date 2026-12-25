@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { createReadStream, createWriteStream } from "node:fs";
-import { mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import path from "node:path";
 import {
@@ -19,9 +20,22 @@ export type BlobWrite = Readonly<{
   absolutePath: string;
 }>;
 
+/** An earlier version of Urma may still be running and decoding a copy used this recently. */
+const COPY_BUSY_MS = 60 * 60_000;
+/** A temporary file this old was left by an interrupted copy. */
+const TEMP_STALE_MS = 24 * 60 * 60_000;
+
+/** Changes whenever a file's content can have changed; null when it is not a readable file. */
+async function fingerprint(file: string): Promise<string | null> {
+  const info = await stat(file, { bigint: true }).catch(() => null);
+  return info?.isFile() ? `${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}` : null;
+}
+
 export class BlobStore {
   readonly #root: string;
   readonly #temp: string;
+  /** Blobs whose hash was already checked in this process. */
+  readonly #verified = new Map<string, string>();
 
   constructor(root: string) {
     this.#root = path.resolve(root);
@@ -59,6 +73,7 @@ export class BlobStore {
     }
   }
 
+  /** Copies a file in under the hash of the bytes copied. */
   async putFile(
     sourcePath: string,
     validate: (temporaryPath: string) => Promise<void> | void = () => {},
@@ -66,14 +81,24 @@ export class BlobStore {
     await this.initialize();
     const temporary = path.join(this.#temp, `${randomUUID()}.tmp`);
     try {
+      const hash = createHash("sha256");
+      let byteSize = 0;
       await pipeline(
         createReadStream(sourcePath),
+        new Transform({
+          transform(chunk: Buffer, _encoding, done) {
+            hash.update(chunk);
+            byteSize += chunk.length;
+            done(null, chunk);
+          },
+        }),
         createWriteStream(temporary, { flags: "wx" }),
       );
       await validate(temporary);
-      const hash = await this.#hashFile(temporary);
-      const info = await stat(temporary);
-      return await this.#promote(temporary, hash, info.size);
+      const blob = await this.#promote(temporary, hash.digest("hex"), byteSize);
+      const written = await fingerprint(blob.absolutePath);
+      if (written !== null) this.#verified.set(blob.absolutePath, written);
+      return blob;
     } catch (error) {
       await rm(temporary, { force: true }).catch(() => undefined);
       if (error instanceof UrmaError) throw error;
@@ -83,6 +108,11 @@ export class BlobStore {
         { cause: error },
       );
     }
+  }
+
+  async #unchanged(file: string): Promise<boolean> {
+    const known = this.#verified.get(file);
+    return known !== undefined && known === await fingerprint(file);
   }
 
   async #hashFile(file: string): Promise<string> {
@@ -161,17 +191,21 @@ export class BlobStore {
         `Artifact ${artifactId} has an invalid blob location; reacquire the artifact`,
       );
     }
+    if (await this.#unchanged(resolved)) return resolved;
+    const before = await fingerprint(resolved);
     const info = await stat(resolved).catch(() => null);
     if (
       !info?.isFile() ||
       info.size < 1 ||
       (await this.#hashFile(resolved)) !== hash
     ) {
+      this.#verified.delete(resolved);
       throw new UrmaError(
         "MEDIA_INVALID",
         `Artifact ${artifactId} is missing or failed SHA-256 validation; reacquire it`,
       );
     }
+    if (before !== null) this.#verified.set(resolved, before);
     return resolved;
   }
 
@@ -206,9 +240,35 @@ export class BlobStore {
     return bytes;
   }
 
+  /** Removes whole-file video copies left by earlier versions, and abandoned temporary files. */
+  async removeCopies(relativePaths: readonly string[], now = Date.now()): Promise<void> {
+    for (const relative of relativePaths) {
+      const file = path.resolve(this.#root, relative);
+      // The path comes from the database; never follow one out of the store.
+      if (!file.startsWith(this.#root + path.sep)) continue;
+      const info = await stat(file).catch(() => null);
+      if (info?.isFile() && now - info.mtimeMs >= COPY_BUSY_MS) {
+        await rm(file, { force: true }).catch(() => undefined);
+      }
+    }
+    for (const name of await readdir(this.#temp).catch(() => [])) {
+      const file = path.join(this.#temp, name);
+      const info = await stat(file).catch(() => null);
+      if (info?.isFile() && now - info.mtimeMs > TEMP_STALE_MS) {
+        await rm(file, { force: true }).catch(() => undefined);
+      }
+    }
+  }
+
+  /** Removes one blob that nothing refers to. */
+  async remove(relativePath: string): Promise<void> {
+    const file = path.resolve(this.#root, relativePath);
+    if (!file.startsWith(this.#root + path.sep)) return;
+    await rm(file, { force: true }).catch(() => undefined);
+  }
+
   async cleanTemps(): Promise<number> {
     await this.initialize();
-    const { readdir } = await import("node:fs/promises");
     const names = await readdir(this.#temp);
     await Promise.all(
       names.map((name) =>

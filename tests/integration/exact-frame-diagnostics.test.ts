@@ -61,6 +61,7 @@ test("exact-frame MCP diagnostics are correlated, cache-aware, failure-visible, 
   process.stderr.write = (() => true) as typeof process.stderr.write;
   const app = await openUrma(
     loadConfig({
+    URMA_STRUCTURED_OUTPUT: "1",
       URMA_DATA_DIR: path.join(directory, "data"),
       URMA_LOCAL_ROOTS: directory,
       URMA_DEBUG: "1",
@@ -158,7 +159,8 @@ test("exact-frame MCP diagnostics are correlated, cache-aware, failure-visible, 
     "500:local-direct,1500:local-direct",
   );
   assert.equal(firstSummary.remoteAcquisitionOccurred, false);
-  assert.equal(firstSummary.ffmpegProcessCount, 2);
+  // Two nearby targets share one decode pass.
+  assert.equal(firstSummary.ffmpegProcessCount, 1);
   assert.equal(typeof firstSummary.sourceResolutionMs, "number");
   assert.equal(typeof firstSummary.exactFrameCacheLookupMs, "number");
   assert.equal(typeof firstSummary.ffmpegExactFrameExtractionMs, "number");

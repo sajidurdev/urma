@@ -230,6 +230,23 @@ test("yt-dlp caller options cannot override the hermetic boundary", () => {
   );
 });
 
+test("yt-dlp is given an FFmpeg folder only when FFmpeg has a path", async () => {
+  const argsFor = async (ffmpeg: string) => {
+    let captured: readonly string[] = [];
+    const ytdlp = new YtDlp({ ...loadConfig(), ffmpeg }, async (executable, args) => {
+      captured = [...args];
+      return { executable, args, code: 0, stdout: Buffer.from("#EXTM3U\n"), stderr: Buffer.alloc(0), wallMs: 1 };
+    }, testRemoteContext);
+    await ytdlp.manifestText("https://cdn.example.test/manifest.m3u8").catch(() => undefined);
+    assert(captured.length > 0);
+    return captured;
+  };
+  assert.equal((await argsFor("ffmpeg")).includes("--ffmpeg-location"), false);
+  const installed = path.join(os.tmpdir(), "tools", "ffmpeg");
+  const args = await argsFor(installed);
+  assert.equal(args[args.indexOf("--ffmpeg-location") + 1], path.dirname(installed));
+});
+
 test("yt-dlp manifest validation selects only typed internal page output", async () => {
   const manifest = "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\nsegment.ts\n#EXT-X-ENDLIST\n";
   let captured: readonly string[] = [];

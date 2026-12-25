@@ -4,6 +4,7 @@ import {
   randomUUID,
   timingSafeEqual,
 } from "node:crypto";
+import { exactText, looseText, writtenWithoutSpaces } from "../core/search-text.js";
 import {
   FrameAcquirer,
   exactFrameRequestKey,
@@ -114,13 +115,19 @@ function cropFields(artifact: StoredArtifact): { crop?: FrameCropGeometry; selec
     ...(artifact.producer.selectedFrame ? { selectedFrame: artifact.producer.selectedFrame as SelectedFrameTimestamp & { timeline: "source" } } : {}) };
 }
 
-function normalize(value: string): string {
-  return value
-    .normalize("NFKC")
-    .toLowerCase()
-    .replace(/[^\p{L}\p{N}]+/gu, " ")
-    .trim();
+/** Frame tools need pictures: an audio file, even one with cover art, has none to show. */
+function videoFromInvestigation(store: UrmaStore, investigationRef: InvestigationRef): ResolvedSource {
+  const source = resolvedFromInvestigation(store, investigationRef);
+  if (source.kind === "local" && source.formats.length > 0 &&
+    source.formats.every((format) => format.videoCodec === "none")) {
+    throw new UrmaError(
+      "MEDIA_INVALID",
+      "This file has no video stream, so there are no frames to show; only its captions can be read",
+    );
+  }
+  return source;
 }
+
 function publicTrack(track: CaptionTrackSummary) {
   return {
     trackRef: track.trackRef,
@@ -413,14 +420,18 @@ type BatchCandidate = {
   startMs: number;
   endMs: number;
   text: string;
-  segmentIds: Set<number>;
+  cues: Map<number, StoredSegment>;
   queryIndexes: Set<number>;
   firstOrder: number;
 };
 type SearchPlan = Readonly<{ normalized: string; tokens: readonly string[] }>;
+/** A search match; `cues` is set when the query runs across two adjacent cues. */
+type SegmentMatch = StoredSegment & Readonly<{ cues?: readonly StoredSegment[] }>;
 type SearchSegmentsResult = Readonly<{
-  matches: StoredSegment[];
+  matches: SegmentMatch[];
   complete: boolean;
+  /** Matched only after ignoring optional marks. */
+  close: boolean;
 }>;
 type ExactFrameResult = Readonly<{
   atMs: number;
@@ -480,43 +491,97 @@ function normalizeSearchInput(input: Pick<SearchInput, "query" | "queries">): {
   }
   return { batch: true, queries };
 }
-function searchPlan(query: string): SearchPlan {
-  const normalized = normalize(query);
-  const tokens = [...new Set(normalized.split(" ").filter(Boolean))];
-  if (!normalized) {
+/** One way of comparing, with the folded cue bodies it has computed so far. */
+type Folding = Readonly<{ fold: (value: string) => string; spaced: boolean; bodies: Array<string | undefined> }>;
+type TrackFolding = Readonly<{ exact: Folding; loose: () => Folding }>;
+
+function trackFolding(segments: readonly StoredSegment[], language: string): TrackFolding {
+  const spaced = !writtenWithoutSpaces(segments.map((segment) => segment.text));
+  let loose: Folding | undefined;
+  return {
+    exact: { fold: exactText, spaced, bodies: [] },
+    loose: () => loose ??= { fold: looseText(language), spaced, bodies: [] },
+  };
+}
+
+function searchPlan(query: string, { fold, spaced }: Folding): SearchPlan {
+  const folded = fold(query);
+  if (!/[\p{L}\p{N}]/u.test(folded)) {
     throw new UrmaError(
       "INVALID_SOURCE",
       "Transcript query must contain searchable letters or numbers",
     );
   }
-  return { normalized, tokens };
+  const tokens = [...new Set(folded.split(" ").filter(Boolean))];
+  // Without spaces between words, a line break must not count as one.
+  return { normalized: spaced ? folded : folded.replaceAll(" ", ""), tokens };
 }
+/** Sentences often run over a cue boundary; a longer pause than this ends them. */
+const ADJACENT_CUE_GAP_MS = 1_500;
 // Keep the scan bounded so a truncated miss is not presented as complete.
-function searchSegments(
+function scanSegments(
   segments: readonly StoredSegment[],
   query: string,
   mode: "phrase" | "terms",
   candidateLimit: number,
-  normalizedBodies?: Array<string | undefined>,
-): SearchSegmentsResult {
-  const plan = searchPlan(query);
-  const matches: StoredSegment[] = [];
+  folding: Folding,
+): Omit<SearchSegmentsResult, "close"> {
+  const plan = searchPlan(query, folding);
+  const matches: SegmentMatch[] = [];
   const scanLimit = Math.min(segments.length, MAX_TRANSCRIPT_SEARCH_SEGMENTS);
-  for (let index = 0; index < scanLimit; index += 1) {
-    const segment = segments[index]!;
-    const body = normalizedBodies
-      ? (normalizedBodies[index] ??= normalize(segment.text))
-      : normalize(segment.text);
-    const matched = mode === "phrase"
+  const bodyAt = (index: number) =>
+    folding.bodies[index] ??= folding.spaced
+      ? folding.fold(segments[index]!.text)
+      : folding.fold(segments[index]!.text).replaceAll(" ", "");
+  const contains = (body: string) =>
+    mode === "phrase"
       ? body.includes(plan.normalized)
       : plan.tokens.every((token) => body.includes(token));
-    if (!matched) continue;
-    matches.push(segment);
+  const joiner = folding.spaced ? " " : "";
+  let body = scanLimit > 0 ? bodyAt(0) : "";
+  for (let index = 0; index < scanLimit; index += 1) {
+    const segment = segments[index]!;
+    const next = segments[index + 1];
+    const nextBody = next ? bodyAt(index + 1) : "";
+    let match: SegmentMatch | undefined;
+    if (contains(body)) {
+      match = segment;
+    } else if (
+      next && next.startMs - segment.endMs <= ADJACENT_CUE_GAP_MS &&
+      !contains(nextBody) && contains(`${body}${joiner}${nextBody}`)
+    ) {
+      match = { ...segment, endMs: next.endMs, text: `${segment.text}${joiner}${next.text}`, cues: [segment, next] };
+    }
+    body = nextBody;
+    if (!match) continue;
+    matches.push(match);
     if (matches.length > candidateLimit) {
       return { matches: matches.slice(0, candidateLimit), complete: false };
     }
   }
   return { matches, complete: scanLimit === segments.length };
+}
+/** Exact matches first; only a query with none is retried ignoring optional marks. */
+function searchSegments(
+  segments: readonly StoredSegment[],
+  query: string,
+  mode: "phrase" | "terms",
+  candidateLimit: number,
+  folding: TrackFolding,
+): SearchSegmentsResult {
+  const exact = scanSegments(segments, query, mode, candidateLimit, folding.exact);
+  if (exact.matches.length > 0) return { ...exact, close: false };
+  const loose = scanSegments(segments, query, mode, candidateLimit, folding.loose());
+  return { ...loose, close: loose.matches.length > 0 };
+}
+/** A range the caller got wrong needs the reason, not an internal error. */
+function assertRequestedRange(startMs: number, endMs: number, durationMs: number): void {
+  try {
+    assertInterval(startMs, endMs, durationMs);
+  } catch (error) {
+    if (error instanceof RangeError) throw new UrmaError("INVALID_SOURCE", error.message, { cause: error });
+    throw error;
+  }
 }
 function hitForSegment(
   all: readonly StoredSegment[],
@@ -547,60 +612,62 @@ function spansOverlap(
     (left.startMs < right.endMs && right.startMs < left.endMs)
   );
 }
-function joinCandidateText(left: string, right: string): string {
-  if (left === right) return left;
-  return `${left}\n${right}`;
+function candidateText(cues: ReadonlyMap<number, StoredSegment>): string {
+  return [...cues.values()]
+    .sort((left, right) => left.ordinal - right.ordinal)
+    .map((cue) => cue.text)
+    .filter((text, index, all) => text !== all[index - 1])
+    .join("\n");
 }
 function addBatchCandidate(
   candidates: BatchCandidate[],
-  segment: StoredSegment,
+  segment: SegmentMatch,
   queryIndex: number,
   order: number,
 ): void {
+  const cues = segment.cues ?? [segment];
   let target = candidates.find((candidate) => spansOverlap(candidate, segment));
   if (!target) {
+    const added = new Map(cues.map((cue) => [cue.id, cue]));
     candidates.push({
       startMs: segment.startMs,
       endMs: segment.endMs,
-      text: segment.text,
-      segmentIds: new Set([segment.id]),
+      text: candidateText(added),
+      cues: added,
       queryIndexes: new Set([queryIndex]),
       firstOrder: order,
     });
     return;
   }
-  if (target.segmentIds.has(segment.id)) {
+  if (cues.every((cue) => target.cues.has(cue.id))) {
     target.queryIndexes.add(queryIndex);
     return;
   }
-  const joined = joinCandidateText(target.text, segment.text);
   target.startMs = Math.min(target.startMs, segment.startMs);
   target.endMs = Math.max(target.endMs, segment.endMs);
-  target.text = joined;
-  target.segmentIds.add(segment.id);
+  for (const cue of cues) target.cues.set(cue.id, cue);
   target.queryIndexes.add(queryIndex);
   target.firstOrder = Math.min(target.firstOrder, order);
   for (let index = candidates.length - 1; index >= 0; index--) {
     const candidate = candidates[index]!;
     if (candidate === target || !spansOverlap(target, candidate)) continue;
-    const merged = joinCandidateText(target.text, candidate.text);
     target.startMs = Math.min(target.startMs, candidate.startMs);
     target.endMs = Math.max(target.endMs, candidate.endMs);
-    target.text = merged;
-    for (const id of candidate.segmentIds) target.segmentIds.add(id);
+    for (const [id, cue] of candidate.cues) target.cues.set(id, cue);
     for (const matched of candidate.queryIndexes) {
       target.queryIndexes.add(matched);
     }
     target.firstOrder = Math.min(target.firstOrder, candidate.firstOrder);
     candidates.splice(index, 1);
   }
+  target.text = candidateText(target.cues);
 }
 function compareText(left: string, right: string): number {
   return left < right ? -1 : left > right ? 1 : 0;
 }
 function batchHits(
   matches: readonly Readonly<{
-    segment: StoredSegment;
+    segment: SegmentMatch;
     queryIndex: number;
     order: number;
   }>[],
@@ -884,9 +951,10 @@ export class EvidenceService {
           ),
       );
       const all = transcript.segments;
+      const folding = trackFolding(all, selected.language);
       if (!requested.batch) {
         const query = requested.queries[0]!;
-        const search = searchSegments(all, query, mode, candidateLimit);
+        const search = searchSegments(all, query, mode, candidateLimit, folding);
         const candidates = search.matches;
         const hits = candidates
           .slice(0, limit)
@@ -940,7 +1008,8 @@ export class EvidenceService {
           omittedHits,
           partial,
           matchSemantics:
-            "NFKC-normalized, lowercased literal substring matching over caption cue text",
+            "NFKC-normalized, lowercased literal substring matching over each caption cue, or two adjacent cues when a match runs across them" +
+            (search.close ? "; no exact match, so accents and other optional marks were ignored" : ""),
           missMeaning: hits.length === 0
             ? partial
               ? "No match was surfaced by the bounded search of the selected caption track; completeness was not established."
@@ -979,18 +1048,19 @@ export class EvidenceService {
         return output;
       }
       const matches: Array<{
-        segment: StoredSegment;
+        segment: SegmentMatch;
         queryIndex: number;
         order: number;
       }> = [];
       let order = 0;
       let candidateCountComplete = true;
-      const normalizedBodies: Array<string | undefined> | undefined =
-        requested.queries.length > 1 ? [] : undefined;
+      let close = false;
+      const overLimit: Array<{ segment: SegmentMatch; queryIndex: number }> = [];
       for (const [queryIndex, query] of requested.queries.entries()) {
-        const search = searchSegments(all, query, mode, candidateLimit, normalizedBodies);
-        candidateCountComplete &&= search.complete &&
-          search.matches.length <= limit;
+        const search = searchSegments(all, query, mode, candidateLimit, folding);
+        close ||= search.close;
+        candidateCountComplete &&= search.complete;
+        overLimit.push(...search.matches.slice(limit).map((segment) => ({ segment, queryIndex })));
         const seen = new Set<number>();
         for (const segment of search.matches.slice(0, limit)) {
           if (seen.has(segment.id)) continue;
@@ -998,6 +1068,15 @@ export class EvidenceService {
           matches.push({ segment, queryIndex, order });
           order += 1;
         }
+      }
+      // A match past one query's limit is not missing when another query already brought in the same cue.
+      const spanKey = (segment: SegmentMatch) => `${segment.id}:${segment.endMs}`;
+      const included = new Set(matches.map(({ segment }) => spanKey(segment)));
+      for (const { segment, queryIndex } of overLimit) {
+        if (included.has(spanKey(segment))) {
+          matches.push({ segment, queryIndex, order });
+          order += 1;
+        } else candidateCountComplete = false;
       }
       const merged = batchHits(matches, requested.queries);
       const hits = merged.hits;
@@ -1047,7 +1126,8 @@ export class EvidenceService {
         returnedCharacters: merged.returnedCharacters,
         partial,
         matchSemantics:
-          "NFKC-normalized, lowercased literal substring matching over caption cue text; overlapping spans merged",
+          "NFKC-normalized, lowercased literal substring matching over each caption cue, or two adjacent cues when a match runs across them; overlapping spans merged" +
+          (close ? "; queries with no exact match ignored accents and other optional marks" : ""),
         missMeaning: hits.length === 0
           ? partial
             ? "No match was surfaced by the bounded search of the selected caption track; completeness was not established."
@@ -1096,7 +1176,7 @@ export class EvidenceService {
       this.store,
       input.investigationRef,
     );
-    assertInterval(input.startMs, input.endMs, source.durationMs);
+    assertRequestedRange(input.startMs, input.endMs, source.durationMs);
     const selected = selectTrack(source, input.trackRef);
     const call = startAcquisition(this.store, {
       sourceRef: source.sourceRef,
@@ -1235,13 +1315,13 @@ export class EvidenceService {
     },
     signal?: AbortSignal,
   ) {
-    const source = resolvedFromInvestigation(
+    const source = videoFromInvestigation(
       this.store,
       input.investigationRef,
     );
     const startMs = input.startMs ?? 0;
     const endMs = input.endMs ?? source.durationMs;
-    assertInterval(startMs, endMs, source.durationMs);
+    assertRequestedRange(startMs, endMs, source.durationMs);
     const call = startAcquisition(this.store, {
       sourceRef: source.sourceRef,
       sourceRevision: source.revision,
@@ -1935,7 +2015,7 @@ export class EvidenceService {
       const crop = validateFrameCrop(input.crop);
       rest.crop = crop;
     }
-    const source = resolvedFromInvestigation(this.store, input.investigationRef);
+    const source = videoFromInvestigation(this.store, input.investigationRef);
     const call = startAcquisition(this.store, {
       sourceRef: source.sourceRef, sourceRevision: source.revision, investigationRef: input.investigationRef,
       operation: "analyze:visual-discovery", method: "ffmpeg-decode", debug: this.config.debug,
@@ -1946,7 +2026,7 @@ export class EvidenceService {
       discovered = await this.discovery.get(source, input.investigationRef, request, signal);
       call.succeed({ networkBytes: 0, networkAccountingComplete: true, metadata: discovered });
     } catch (error) { call.fail(error); throw error; }
-    const timesMs = discovered.candidates.map((candidate) => candidate.requestedAtMs);
+    const timesMs = discovered.shots?.frameTimesMs ?? discovered.candidates.map((candidate) => candidate.requestedAtMs);
     if (!timesMs.length) {
       const emptyCall = startAcquisition(this.store, {
         sourceRef: source.sourceRef, sourceRevision: source.revision, investigationRef: input.investigationRef,
@@ -1979,11 +2059,11 @@ export class EvidenceService {
       throw new UrmaError("INVALID_SOURCE", "Refinement uses request.budget (1-12); cursor, pageSize and maxTargets apply only to cadence");
     }
     if (signal?.aborted) throw new UrmaError("CANCELLED", "Refinement was cancelled before timestamp selection");
-    const source = resolvedFromInvestigation(this.store, input.investigationRef);
+    const source = videoFromInvestigation(this.store, input.investigationRef);
     const startMs = request.startMs ?? 0;
     const endMs = request.endMs ?? source.durationMs;
     try {
-      assertInterval(startMs, endMs, source.durationMs);
+      assertRequestedRange(startMs, endMs, source.durationMs);
     } catch (cause) {
       throw new UrmaError("INVALID_SOURCE", `Refinement range [${startMs},${endMs}) must be non-empty and within source duration ${source.durationMs} ms`, { cause });
     }
@@ -2071,7 +2151,7 @@ export class EvidenceService {
         const sourceStarted = performance.now();
         let source!: ResolvedSource;
         try {
-          source = resolvedFromInvestigation(
+          source = videoFromInvestigation(
             this.store,
             input.investigationRef,
           );
@@ -2138,7 +2218,7 @@ export class EvidenceService {
             );
           }
         } else {
-          assertInterval(
+          assertRequestedRange(
             input.request.startMs,
             input.request.endMs,
             source.durationMs,

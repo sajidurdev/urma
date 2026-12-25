@@ -1,4 +1,5 @@
 import { setImmediate } from "node:timers/promises";
+import { primaryVideoStream } from "../core/video-stream.js";
 import type { UrmaConfig } from "../config.js";
 import { UrmaError } from "../core/errors.js";
 import { analysisDimensions, analyzeVisualDelta, isConservativeVisualMatch, VISUAL_DELTA_VERSION, type AnalysisDimensions } from "../core/visual-delta.js";
@@ -26,7 +27,7 @@ type GroupMember = Readonly<{
 
 export function probedAnalysisDimensions(probe: Record<string, unknown>): AnalysisDimensions {
   const streams = Array.isArray(probe.streams) ? probe.streams as Record<string, unknown>[] : [];
-  const stream = streams.find((item) => item.codec_type === "video");
+  const stream = primaryVideoStream(streams);
   if (!stream || typeof stream.width !== "number" || typeof stream.height !== "number") {
     throw new UrmaError("MEDIA_INVALID", "Visual analysis requires a video stream with valid display geometry");
   }
@@ -45,11 +46,11 @@ export class VisualAnalyzer {
   readonly #identityCache = new Map<ArtifactId, FullResolutionIdentity>();
   constructor(readonly config: UrmaConfig, readonly blobs: BlobStore) {}
 
-  async withBudget<T>(signal: AbortSignal | undefined, worker: (budget: AnalysisBudget) => Promise<T>): Promise<T> {
+  async withBudget<T>(signal: AbortSignal | undefined, worker: (budget: AnalysisBudget) => Promise<T>, limitMs = 15_000): Promise<T> {
     if (signal?.aborted) throw new UrmaError("CANCELLED", "Visual analysis was cancelled before decoding");
     if (this.#active >= 2) throw new UrmaError("OUTPUT_LIMIT_EXCEEDED", "Visual analysis is limited to two simultaneous jobs; retry after an active job finishes", { retryable: true });
     this.#active++;
-    const timeoutMs = Math.min(15_000, this.config.limits.mediaTimeoutMs);
+    const timeoutMs = Math.min(limitMs, this.config.limits.mediaTimeoutMs);
     const deadline = performance.now() + timeoutMs;
     const timeout = AbortSignal.timeout(timeoutMs);
     const combined = signal ? AbortSignal.any([signal, timeout]) : timeout;
@@ -57,7 +58,7 @@ export class VisualAnalyzer {
       if (signal?.aborted) throw new UrmaError("CANCELLED", "Visual analysis was cancelled");
       const remaining = Math.ceil(deadline - performance.now());
       if (remaining < 1 || timeout.aborted) throw new UrmaError("MEDIA_ACQUISITION_TIMEOUT", `Visual analysis exceeded its ${timeoutMs} ms deadline`);
-      return Math.min(15_000, remaining);
+      return Math.min(timeoutMs, remaining);
     };
     try {
       const value = await worker({ signal: combined, remainingMs });
@@ -77,7 +78,7 @@ export class VisualAnalyzer {
     const file = this.blobs.pathForHash(frame.artifact.sha256);
     const probe = await new Ffprobe(this.config).inspect(file, budget.signal);
     const dimensions = probedAnalysisDimensions(probe);
-    const stream = (probe.streams as Record<string, unknown>[]).find((item) => item.codec_type === "video")!;
+    const stream = primaryVideoStream(probe.streams as Record<string, unknown>[])!;
     const sar = stream.sample_aspect_ratio;
     const nativeGrid = stream.width === dimensions.width && stream.height === dimensions.height &&
       (sar === undefined || sar === "N/A" || sar === "0:1" || sar === "1:1") &&

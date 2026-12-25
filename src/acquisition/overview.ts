@@ -16,7 +16,7 @@ import {
 } from "../core/model.js";
 import { deterministicRequestKey } from "../core/request-key.js";
 import type { ResolvedSource } from "../sources/types.js";
-import { verifyPinnedLocalVideo } from "../sources/local.js";
+import { readLocalVideo } from "../sources/local.js";
 import { Ffmpeg } from "../subprocess/ffmpeg.js";
 import { collectBinaryVersions } from "../subprocess/versions.js";
 import { BlobStore } from "../store/blob-store.js";
@@ -27,6 +27,8 @@ import { createPanel, RULER_STYLE_VERSION } from "./panel.js";
 import { StoryboardAcquirer } from "./storyboard.js";
 import type { RemoteOperationContext } from "../remote/operation-context.js";
 
+/** Part of the cache key; raise it when the same request would draw a different picture. */
+const OVERVIEW_RENDER_VERSION = "overview-v2";
 type OverviewSource = "native-storyboard" | "navigation-media";
 type OverviewScope = Readonly<{ startMs: number; endMs: number }>;
 export type OverviewResult = Readonly<{
@@ -222,10 +224,7 @@ export class OverviewAcquirer {
     const media = source.kind === "local"
       ? null
       : await this.media.navigation(source, ref, signal);
-    const mediaPath = source.kind === "local"
-      ? await verifyPinnedLocalVideo(source.safeMetadata.localSnapshot, this.blobs)
-      : media?.path;
-    if (!mediaPath) {
+    if (source.kind !== "local" && !media?.path) {
       throw new UrmaError(
         "TARGETED_MEDIA_UNAVAILABLE",
         "No navigation media was acquired for the requested overview",
@@ -235,11 +234,17 @@ export class OverviewAcquirer {
     const frames: string[] = [];
     const cells: OverviewCell[] = [];
     const sourceArtifactId = media?.artifact?.artifactId ?? null;
+    const extract = async (mediaPath: string): Promise<void> => {
+      for (const [index, time] of requested.entries()) {
+        const output = path.join(working, `cell-${index}.jpg`);
+        await ffmpeg.extractJpeg(mediaPath, time, output, signal);
+        await ffmpeg.validateJpeg(output);
+        frames.push(output);
+      }
+    };
+    if (media) await extract(media.path);
+    else await readLocalVideo(source, this.config, extract);
     for (const [index, time] of requested.entries()) {
-      const output = path.join(working, `cell-${index}.jpg`);
-      await ffmpeg.extractJpeg(mediaPath, time, output, signal);
-      await ffmpeg.validateJpeg(output);
-      frames.push(output);
       cells.push({
         index,
         timestampMs: time,
@@ -275,7 +280,7 @@ export class OverviewAcquirer {
       source.revision,
       "overview",
       { startMs, endMs, count: OVERVIEW_CELL_COUNT, ...(rulers ? { rulers: true, rulerStyle: RULER_STYLE_VERSION } : {}) },
-      OVERVIEW_CONTRACT_ID,
+      OVERVIEW_RENDER_VERSION,
     );
     const cached = this.store.getArtifactByRequest(requestKey);
     if (cached) {

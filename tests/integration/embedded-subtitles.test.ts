@@ -22,7 +22,7 @@ async function fixture(t: test.TestContext, codec = "subrip", offset = 0, multip
     ...(multiple ? ["-i", second] : []), "-map", "0:v:0", "-map", "1:s:0", ...(multiple ? ["-map", "2:s:0"] : []),
     "-c:v", "libx264", "-c:s", codec, "-metadata:s:s:0", "language=eng", "-disposition:s:0", multiple ? "0" : "default",
     ...(multiple ? ["-metadata:s:s:1", "language=fra", "-disposition:s:1", "default"] : []), "-output_ts_offset", String(offset), "-y", video], { timeoutMs: 30_000 });
-  const base = loadConfig({ URMA_DATA_DIR: path.join(directory, "data"), URMA_LOCAL_ROOTS: directory });
+  const base = loadConfig({ URMA_STRUCTURED_OUTPUT: "1", URMA_DATA_DIR: path.join(directory, "data"), URMA_LOCAL_ROOTS: directory });
   const config = resourceBytes ? { ...base, limits: { ...base.limits, resourceBytes } } : base;
   const app = await openUrma(config), server = buildMcpServer(app.evidence, app.store, app.blobs, app.config);
   const client = new Client({ name: "embedded-subtitle-test", version: "1" });
@@ -40,7 +40,6 @@ for (const [codec, offset] of [["subrip", 0], ["webvtt", 7], ["mov_text", 7]] as
     assert.equal(captionTracks.length, 1); assert.equal(captionTracks[0]?.embedded?.codec, codec);
     assert.equal(captionTracks[0]?.kind, "unknown"); assert.equal(captionTracks[0]?.language, "eng");
     assert.equal(app.store.listTranscriptTracks(sourceRef, source.snapshotRevision).length, 0, "inspection does not extract subtitles");
-    if (codec === "mov_text") await writeFile(video, "original file replaced before subtitle acquisition");
     const search = await client.callTool({ name: "search_transcript", arguments: { investigationRef, query: "Embedded English", mode: "phrase" } });
     assert(!search.isError, JSON.stringify(search.content));
     const output = search.structuredContent as { track: { embedded: { streamIndex: number } }; hits: { startMs: number; endMs: number }[] };
@@ -50,7 +49,6 @@ for (const [codec, offset] of [["subrip", 0], ["webvtt", 7], ["mov_text", 7]] as
     assert(!read.isError, JSON.stringify(read.content));
     const artifact = app.store.listArtifacts(sourceRef, source.snapshotRevision).find((item) => item.kind === "caption")!;
     assert.equal(artifact.producer.timeline, "container-origin-relative");
-    assert(artifact.producer.inputArtifactId);
     await client.readResource({ uri: `urma://investigation/${investigationRef.split(":").at(-1)}/artifact/${artifact.sha256}` });
     await writeFile(video, "original file replaced after inspection");
     const second = await app.evidence.inspectVideo({ source: sourceRef });
@@ -87,14 +85,14 @@ test("refresh discovers embedded tracks without rewriting an older local snapsho
   const snapshot = app.store.getSnapshot(inspected.sourceRef, inspected.source.snapshotRevision)!;
   const locator = app.store.getLocator(inspected.sourceRef, snapshot.descriptor.reopenLocatorDigest as string)!;
   const legacyRevision = `local:v2:${"1".repeat(64)}`;
-  const upgraded = await openUrma(loadConfig({ URMA_DATA_DIR: path.join(directory, "upgraded-data"), URMA_LOCAL_ROOTS: directory }));
+  const upgraded = await openUrma(loadConfig({ URMA_STRUCTURED_OUTPUT: "1", URMA_DATA_DIR: path.join(directory, "upgraded-data"), URMA_LOCAL_ROOTS: directory }));
   try {
     upgraded.store.putSourceSnapshot({ source: { ...source, latestRevision: legacyRevision },
       snapshot: { ...snapshot, revision: legacyRevision, descriptor: { ...snapshot.descriptor, captionTracks: [] } }, locators: [locator] });
     const before = await upgraded.evidence.inspectVideo({ source: inspected.sourceRef });
     assert.equal(before.captionTracks.length, 0);
     const after = await upgraded.evidence.inspectVideo({ source: inspected.sourceRef, freshness: "refresh" });
-    assert.match(after.source.snapshotRevision, /^local:v3:/u);
+    assert.match(after.source.snapshotRevision, /^local:v4:/u);
     assert.equal(after.sourceRef, before.sourceRef);
     assert.equal(after.captionTracks.length, 1);
     assert.deepEqual(upgraded.store.getSnapshot(inspected.sourceRef, legacyRevision)?.descriptor.captionTracks, []);

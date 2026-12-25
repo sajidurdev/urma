@@ -36,14 +36,8 @@ const REVISION = "local:identical-frame-concurrency";
 const DURATION_MS = 10_000;
 const AT_MS = 1_000;
 const EMPTY_LOCAL_SNAPSHOT = {
-  version: "local-snapshot-v1" as const,
-  video: {
-    artifactId: artifactIdFromSha256("0".repeat(64)),
-    sha256: "0".repeat(64),
-    byteSize: 1,
-    blobPath: path.join("00", "00", "0".repeat(64)),
-    extension: null,
-  },
+  version: "local-snapshot-v2" as const,
+  video: { size: 1, mtimeNs: "0", sample: "0".repeat(64) },
   caption: null,
 };
 

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import { assertPublishingIdentity, readMetadata, validateMetadata, validateReleaseRequest } from "../validate-metadata.mjs";
 
@@ -6,6 +7,12 @@ test("current metadata agrees, including repository .git normalization", () => {
   const { pkg, server } = readMetadata();
   assert.equal(validateMetadata(pkg, server).package_name, pkg.name);
   assertPublishingIdentity(pkg);
+});
+
+test("the changelog describes the version being released", () => {
+  const version = readMetadata().pkg.version.split("-")[0];
+  const changelog = readFileSync(new URL("../../CHANGELOG.md", import.meta.url), "utf8");
+  assert(changelog.split(/\r?\n/u).some((line) => line.split(" ")[0] === "##" && line.split(" ")[1] === version), `CHANGELOG.md has no "## ${version}" section`);
 });
 
 test("reject metadata drift and malformed npm/stdio records", () => {

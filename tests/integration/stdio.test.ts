@@ -111,6 +111,7 @@ test("stdio server keeps stdout protocol-clean", async (t) => {
     cwd: process.cwd(),
     env: {
       ...getDefaultEnvironment(),
+      URMA_STRUCTURED_OUTPUT: "1",
       URMA_DATA_DIR: path.join(directory, "data"),
       URMA_LOCAL_ROOTS: directory,
     },
@@ -209,6 +210,7 @@ test("raw stdio stdout stays valid MCP JSON-RPC through startup, discovery, requ
       URMA_DATA_DIR: dataDir,
       URMA_LOCAL_ROOTS: directory,
       URMA_DEBUG: "1",
+      URMA_STRUCTURED_OUTPUT: "1",
       URMA_DEBUG_FILE: debugFile,
     },
     shell: false,
@@ -503,7 +505,7 @@ test("packaged CLI exposes only MCP stdio, doctor, and version", async () => {
     assert.equal(result.stdout, "");
     assert.equal(
       stderr,
-      "Usage: urma [setup [--data-dir PATH] [--client generic --config PATH] | doctor | --version | -v]\n",
+      "Usage: urma [setup [APP...] [--data-dir PATH] [--client generic --config PATH] | doctor | --version | -v]\n",
     );
   }
 });

@@ -1,14 +1,15 @@
 import { setImmediate } from "node:timers/promises";
+import { primaryVideoStream } from "../core/video-stream.js";
 import type { UrmaConfig } from "../config.js";
 import { assertInterval } from "../core/coverage.js";
 import { UrmaError } from "../core/errors.js";
 import { frameCropGeometry, validateFrameCrop, type FrameCrop } from "../core/frame-crop.js";
 import type { InvestigationRef } from "../core/ids.js";
 import { analyzeVisualDelta, type VisualDelta } from "../core/visual-delta.js";
-import { verifyPinnedLocalVideo } from "../sources/local.js";
+import { checkLocalVideo, readLocalVideo } from "../sources/local.js";
 import type { ResolvedSource } from "../sources/types.js";
 import type { UrmaStore } from "../store/store.js";
-import { Ffmpeg, type RgbFrame } from "../subprocess/ffmpeg.js";
+import { Ffmpeg, MAX_SCAN_MS, type RgbFrame } from "../subprocess/ffmpeg.js";
 import { Ffprobe } from "../subprocess/ffprobe.js";
 import { collectBinaryVersions } from "../subprocess/versions.js";
 import { FrameAcquirer, mediaForGlobalTimestamp } from "./frames.js";
@@ -16,7 +17,7 @@ import { chooseFrameTransport } from "./transport-policy.js";
 import { parseStoredVideoCoverage } from "./video-timing.js";
 import { probedAnalysisDimensions, VisualAnalyzer } from "./visual-analysis.js";
 
-export const DISCOVERY_VERSION = "visual-transition-v3";
+export const DISCOVERY_VERSION = "visual-transition-v5";
 export type DiscoveryRequest = Readonly<{
   kind: "discover"; startMs?: number | undefined; endMs?: number | undefined;
   budget: number; maxFrames?: number | undefined; minRegionRatio?: number | undefined;
@@ -24,16 +25,21 @@ export type DiscoveryRequest = Readonly<{
 }>;
 export const MAX_EXCLUDED_REGIONS = 8;
 /**
- * Above this many decoded source pixels a sequential pass cannot finish in the analysis deadline.
- * Decode speed depends heavily on content: on one thread, real YouTube 1080p60 h264 ran at about
- * 1.4e9 px/s (5 s per minute) and synthetic static screens at about 4.7e9 px/s. Below this gate the
- * pass is attempted with a time cap; slow content near the gate times out and falls back.
+ * Decode speed depends on the content and the computer: on one thread, real YouTube 1080p60 h264 ran
+ * at about 1.4e9 px/s and synthetic static screens at about 4.7e9 px/s. Ranges with more source pixels
+ * than PROBE_ABOVE_PIXELS are timed on a TIMED_PIXELS piece first, so a hopeless pass is not started.
  */
-export const SEQUENTIAL_SURVEY_PIXELS = 40_000_000_000;
+const PROBE_ABOVE_PIXELS = 20_000_000_000, TIMED_PIXELS = 2_000_000_000;
+/** One piece only suggests the speed of the rest, so a pass is skipped only when clearly too slow. */
+const PROBE_MARGIN = 1.2;
+/** Leaves room for returning the frames within a client's usual 60 s tool limit. */
+const DISCOVERY_DEADLINE_MS = MAX_SCAN_MS;
+/** Keyframes read at once when jumping through a range that is too long to decode. */
+const JUMP_JOBS = 4;
 /** Longest range discovery downloads from a streamed source in one call. */
 export const MAX_STREAMED_RANGE_MS = 60_000;
 /** Time kept back from the every-frame pass so a sampled survey can still run if it times out. */
-const FALLBACK_RESERVE_MS = 5_000;
+const FALLBACK_RESERVE_MS = 10_000;
 /**
  * Mean absolute difference (0-1) a frame may have from the start of its still period and still count
  * as unchanged. Measured: ignores a moving mouse cursor and CRF 23 keyframe re-encoding; detects a
@@ -52,6 +58,15 @@ const SAMPLE_SHARE = 4;
 const MIN_REFINE_POINTS = 2, MAX_REFINE_POINTS = 16;
 /** Stop starting refinement decodes this close to the analysis deadline and keep observed intervals. */
 const REFINE_RESERVE_MS = 3_000;
+/** Cuts closer together than this are one cut, such as a flash. */
+const MIN_SHOT_MS = 400;
+/**
+ * Moving content counts as edited shots from two cuts on, spaced at least this far apart on average.
+ * One large jump can be a dialog opening, and several a second are flashing.
+ */
+const MIN_CUTS = 2, MIN_MEAN_SHOT_MS = 1_000;
+/** Most shot starts listed in one result; each costs a few bytes. */
+const MAX_REPORTED_SHOTS = 500;
 type Transition = Readonly<{ before: RgbFrame; after: RgbFrame; exactFrame: boolean; delta: VisualDelta }>;
 type FallbackReason = "many-changes" | "mostly-changing" | "range-too-long" | "keyframes-requested";
 type Survey = Readonly<{
@@ -89,7 +104,7 @@ export class DiscoveryAcquirer {
     const transportArtifactIds = new Set<string>();
     let availableEndMs = endMs;
     if (source.kind === "local") {
-      mediaPath = await verifyPinnedLocalVideo(source.safeMetadata.localSnapshot, this.analyzer.blobs);
+      mediaPath = await checkLocalVideo(source, this.config);
       const timing = source.safeMetadata.videoTiming;
       const coverage = typeof timing === "object" && timing !== null
         ? parseStoredVideoCoverage(timing as Record<string, unknown>) : null;
@@ -126,12 +141,12 @@ export class DiscoveryAcquirer {
       transportArtifactIds.add(selected.parent.artifactId);
       availableEndMs = selected.parent.endMs!;
     }
-    return await this.analyzer.withBudget(signal, async (budget) => {
+    const survey = () => this.analyzer.withBudget(signal, async (budget) => {
       const probe = await new Ffprobe(this.config).inspect(mediaPath, budget.signal);
       const dimensions = probedAnalysisDimensions(probe);
       // Excluded regions are masked in analysis frames only; returned JPEGs stay unaltered.
       const masks = excludedRegions.map((region) => frameCropGeometry(region, dimensions.width, dimensions.height).pixels);
-      const stream = (probe.streams as Record<string, unknown>[]).find((item) => item.codec_type === "video")!;
+      const stream = primaryVideoStream(probe.streams as Record<string, unknown>[])!;
       const fps = Math.max(frameRate(stream.avg_frame_rate), frameRate(stream.r_frame_rate)) || 30;
       const spanMs = endMs - startMs;
       const versions = await collectBinaryVersions(this.config, ["ffmpeg"], budget.signal);
@@ -166,6 +181,23 @@ export class DiscoveryAcquirer {
         return { emitted: result.length, frames: inRange(result, offset,
           (time) => afterMs === undefined ? time >= scanStart : time > afterMs, scanEnd) };
       };
+      // Reads one keyframe near each of `count` even points, so the cost does not grow with the range.
+      const jump = async (count: number): Promise<RgbFrame[]> => {
+        const found = new Map<number, RgbFrame>();
+        let next = 0;
+        const worker = async () => {
+          for (let index = next++; index < count; index = next++) {
+            const [frame] = await ffmpeg.rgbFrames(mediaPath, dimensions, { seekMs: startMs + spanMs * index / count, endMs,
+              maxFrames: 1, nearestKeyframe: true, timeoutMs: budget.remainingMs(), ...(masks.length ? { masks } : {}) }, budget.signal);
+            if (frame && frame.presentationTimeMs >= startMs && frame.presentationTimeMs < endMs) found.set(frame.presentationTimeMs, frame);
+          }
+        };
+        const settled = await Promise.allSettled(Array.from({ length: JUMP_JOBS }, worker));
+        const failed = settled.find((outcome) => outcome.status === "rejected");
+        if (failed) throw failed.reason;
+        decoded += found.size;
+        return [...found.values()].sort((a, b) => a.presentationTimeMs - b.presentationTimeMs);
+      };
       const compare = (before: RgbFrame, after: RgbFrame, exactFrame: boolean): Transition =>
         ({ before, after, exactFrame, delta: analyzeVisualDelta(before.rgb, after.rgb, dimensions) });
       const qualifies = (transition: Transition) => (transition.delta.regions[0]?.changedPixelRatio ?? 0) >= minRegionRatio;
@@ -186,13 +218,14 @@ export class DiscoveryAcquirer {
       let flagged: Transition[] = [];
       let fallbackReason: FallbackReason | null = request.keyframeAssist ? "keyframes-requested" : null;
       let suggestedExcludeRegion: FrameCrop | null = null;
+      // Set when moving content is described by its camera cuts instead of by sampled differences.
+      let shotStartsMs: number[] | null = null;
       const pixels = spanMs / 1000 * fps * Number(stream.width) * Number(stream.height);
-      if (!(pixels <= SEQUENTIAL_SURVEY_PIXELS)) fallbackReason ??= "range-too-long";
 
       // Every-frame pass: one sequential decode compares each frame with the start of its still
       // period, so a change is found at the first frame that shows it, however brief.
-      const passTimeoutMs = budget.remainingMs() - FALLBACK_RESERVE_MS;
-      if (passTimeoutMs < 1_000) fallbackReason ??= "range-too-long";
+      const passTimeoutMs = () => budget.remainingMs() - FALLBACK_RESERVE_MS;
+      if (passTimeoutMs() < 1_000) fallbackReason ??= "range-too-long";
       let pass: Awaited<ReturnType<Ffmpeg["rgbChanges"]>> | null = null;
       let passOffset = 0;
       let passSampleFrames: RgbFrame[] | null = null;
@@ -206,11 +239,18 @@ export class DiscoveryAcquirer {
         const branchCap = Math.max(1, Math.floor((maxFrames - 2 * passSamples - 2) / 2));
         const { input, inputSeek, offset } = await locate(startMs, endMs);
         passOffset = offset;
+        const compareFrames = (fromMs: number, toMs: number, branchCap: number) => ffmpeg.rgbChanges(input, dimensions, {
+          seekMs: inputSeek + fromMs, endMs: inputSeek + toMs, maxFrames: cap, timeoutMs: passTimeoutMs(),
+          noise: STILL_NOISE, minStillMs: MIN_STILL_MS, sampleStrideMs: passStrideMs, branchCap, cuts: true, ...(masks.length ? { masks } : {}),
+        }, budget.signal);
         try {
-          pass = await ffmpeg.rgbChanges(input, dimensions, {
-            seekMs: inputSeek, endMs: inputSeek + spanMs, maxFrames: cap, timeoutMs: passTimeoutMs,
-            noise: STILL_NOISE, minStillMs: MIN_STILL_MS, sampleStrideMs: passStrideMs, branchCap, ...(masks.length ? { masks } : {}),
-          }, budget.signal);
+          if (pixels > PROBE_ABOVE_PIXELS) {
+            const share = TIMED_PIXELS / pixels;
+            const started = performance.now();
+            decoded += (await compareFrames(spanMs * (0.5 - share / 2), spanMs * (0.5 + share / 2), 1)).emitted;
+            if ((performance.now() - started) / share > PROBE_MARGIN * passTimeoutMs()) fallbackReason = "range-too-long";
+          }
+          if (fallbackReason === null) pass = await compareFrames(0, spanMs, branchCap);
         } catch (error) {
           // Only this pass's own time cap falls back; cancellation and the job deadline still fail the call.
           if (!(error instanceof UrmaError && error.code === "MEDIA_ACQUISITION_TIMEOUT") || budget.signal.aborted) throw error;
@@ -246,13 +286,21 @@ export class DiscoveryAcquirer {
         } else {
           flagged = changes.filter(qualifies).sort(byRank);
           survey = { mode: "every-frame", stillNoise: STILL_NOISE, samples: null, strideMs: null, largestGapMs: null,
-            busyIntervals: [...busy].sort((a, b) => (b.endMs - b.startMs) - (a.endMs - a.startMs) || a.startMs - b.startMs).slice(0, 5),
-            busyMs, flaggedIntervals: flagged.length, fallbackReason: null, suggestedExcludeRegion: persistentRegion(flagged) };
+            busyIntervals: longest(busy), busyMs, flaggedIntervals: flagged.length, fallbackReason: null,
+            suggestedExcludeRegion: persistentRegion(flagged) };
+        }
+        // Moving content has no still states to compare, but its cuts were logged for every frame.
+        const cuts = fallbackReason !== null && pass.complete
+          ? separateCuts(pass.cuts.map((time) => time + offset), startMs, endMs) : [];
+        if (cuts.length >= MIN_CUTS && spanMs / (cuts.length + 1) >= MIN_MEAN_SHOT_MS) {
+          shotStartsMs = [startMs, ...cuts];
+          survey = { mode: "every-frame", stillNoise: STILL_NOISE, samples: null, strideMs: null, largestGapMs: null,
+            busyIntervals: longest(busy), busyMs, flaggedIntervals: cuts.length, fallbackReason, suggestedExcludeRegion };
         }
       }
 
       // Sampled fallback: survey the range at even intervals, then refine each difference.
-      if (fallbackReason !== null) {
+      if (fallbackReason !== null && shotStartsMs === null) {
         const budgetLeft = maxFrames - decoded;
         const surveyFrames = Math.max(2, Math.floor(budgetLeft / 2));
         let strideMs = spanMs / surveyFrames;
@@ -264,7 +312,9 @@ export class DiscoveryAcquirer {
           samples = passSampleFrames;
           strideMs = passStrideMs;
         } else {
-          samples = (await scan(startMs, endMs, Math.min(surveyFrames, maxFrames - decoded), { strideMs, keyframes: mode === "keyframes" })).frames;
+          samples = fallbackReason === "range-too-long" && source.kind === "local"
+            ? await jump(surveyFrames)
+            : (await scan(startMs, endMs, Math.min(surveyFrames, maxFrames - decoded), { strideMs, keyframes: mode === "keyframes" })).frames;
           // Fewer than two keyframes cannot reveal a change; decode the range instead.
           if (mode === "keyframes" && samples.length < 2 && maxFrames - decoded >= 2) {
             mode = "decoded-stride";
@@ -307,7 +357,10 @@ export class DiscoveryAcquirer {
         // and following each would spend the whole budget on one interval.
         return await refine(found.sort(byRank)[0]!, pending);
       };
-      const selected = flagged.slice(0, request.budget);
+      // Samples of a long or busy range differ almost everywhere, and the largest differences can sit
+      // close together. Take the largest from each part so the frames cover the whole range.
+      const selected = survey!.samples === null ? flagged.slice(0, request.budget)
+        : spreadOut(flagged, startMs, endMs, request.budget);
       const refined: Transition[] = [];
       for (const [index, transition] of selected.entries()) refined.push(...await refine(transition, selected.length - index));
       const seen = new Set<number>();
@@ -316,7 +369,13 @@ export class DiscoveryAcquirer {
         return seen.has(key) ? false : (seen.add(key), true);
       });
       const kept = unique.slice(0, request.budget).sort((a, b) => a.after.presentationTimeMs - b.after.presentationTimeMs);
-      const candidateCount = flagged.length - selected.length + unique.length;
+      const shots = shotStartsMs === null ? null : {
+        count: shotStartsMs.length,
+        startsMs: shotStartsMs.slice(0, MAX_REPORTED_SHOTS),
+        frameTimesMs: shotFrameTimes(shotStartsMs, endMs, request.budget),
+      };
+      const candidateCount = shots ? shots.count : flagged.length - selected.length + unique.length;
+      const shown = shots ? new Set(shots.frameTimesMs.map((time) => shots.startsMs.findLastIndex((start) => start <= time))).size : kept.length;
       const result = {
         policy: DISCOVERY_VERSION,
         semanticInterpretation: false as const, continuousObservation: false as const,
@@ -325,7 +384,12 @@ export class DiscoveryAcquirer {
         minRegionRatio, excludedRegions,
         budget: request.budget, maxFrames, decodedAnalysisFrames: decoded,
         survey: survey!,
-        candidateCount, omittedCandidateCount: candidateCount - kept.length,
+        candidateCount, omittedCandidateCount: Math.max(0, candidateCount - shown),
+        selection: shots ? "shots" as const : "changes" as const,
+        shots,
+        // Every change found, not only the ones returned as frames, so none is hidden by the budget.
+        // Between samples only the refined changes have a known time; the rest are counted, not timed.
+        changeTimesMs: shots ? [] : [...new Set((survey!.samples === null ? flagged : unique).map((transition) => Math.floor(transition.after.presentationTimeMs)))].sort((a, b) => a - b),
         candidates: kept.map((transition) => {
           const region = transition.delta.regions[0];
           return {
@@ -344,8 +408,67 @@ export class DiscoveryAcquirer {
       };
       if (Buffer.byteLength(JSON.stringify(result)) > 128 * 1024) throw new UrmaError("OUTPUT_LIMIT_EXCEEDED", "Discovery hints exceed the 128 KiB analysis payload budget; lower the candidate budget");
       return result;
-    });
+    }, DISCOVERY_DEADLINE_MS);
+    return source.kind === "local" ? await readLocalVideo(source, this.config, survey) : await survey();
   }
+}
+
+function longest(busy: readonly { startMs: number; endMs: number }[]) {
+  return [...busy].sort((a, b) => (b.endMs - b.startMs) - (a.endMs - a.startMs) || a.startMs - b.startMs).slice(0, 5);
+}
+
+/** The first item of each of `count` equal parts of the range, then the first of what is left. */
+function spreadOut(ranked: readonly Transition[], startMs: number, endMs: number, count: number): Transition[] {
+  const parts = new Set<number>();
+  const first = ranked.filter(({ after }) => {
+    const part = Math.min(count - 1, Math.floor((after.presentationTimeMs - startMs) / (endMs - startMs) * count));
+    return parts.has(part) ? false : (parts.add(part), true);
+  });
+  return [...first, ...ranked.filter((item) => !first.includes(item))].slice(0, count);
+}
+
+/** Cut times inside the range, without the first decoded frame and without bursts. */
+function separateCuts(times: readonly number[], startMs: number, endMs: number): number[] {
+  const cuts: number[] = [];
+  for (const time of times) {
+    if (time - (cuts.at(-1) ?? startMs) >= MIN_SHOT_MS && time < endMs) cuts.push(time);
+  }
+  return cuts;
+}
+
+/**
+ * Times to show for a list of shots. With more shots than frames, the range is split into equal parts
+ * and each shows its longest shot, so the whole timeline is covered. With frames to spare, long shots
+ * get more than one, which shows how they progress.
+ */
+function shotFrameTimes(starts: readonly number[], endMs: number, budget: number): number[] {
+  const shots = starts.map((startMs, index) => ({ startMs, lengthMs: (starts[index + 1] ?? endMs) - startMs, frames: 0 }));
+  const longestFirst = [...shots].sort((a, b) => b.lengthMs - a.lengthMs || a.startMs - b.startMs);
+  let left = budget;
+  if (shots.length > budget) {
+    const partMs = (endMs - starts[0]!) / budget;
+    for (let part = 0; part < budget; part++) {
+      const shot = longestFirst.find((item) =>
+        Math.min(budget - 1, Math.floor((item.startMs + item.lengthMs / 2 - starts[0]!) / partMs)) === part);
+      if (shot) { shot.frames = 1; left--; }
+    }
+    for (const shot of longestFirst) if (left > 0 && shot.frames === 0) { shot.frames = 1; left--; }
+  } else {
+    for (const shot of shots) shot.frames = 1;
+    left -= shots.length;
+    while (left > 0) {
+      let widest: (typeof shots)[number] | undefined;
+      for (const shot of shots) {
+        const spacing = shot.lengthMs / (shot.frames + 1);
+        if (spacing >= MIN_SHOT_MS && (!widest || spacing > widest.lengthMs / (widest.frames + 1))) widest = shot;
+      }
+      if (!widest) break;
+      widest.frames++;
+      left--;
+    }
+  }
+  return shots.flatMap((shot) => Array.from({ length: shot.frames }, (_, index) =>
+    Math.floor(shot.startMs + (index + 0.5) * shot.lengthMs / shot.frames)));
 }
 
 /** Spans not covered by a still period: changes there were continuous and are not localized. */

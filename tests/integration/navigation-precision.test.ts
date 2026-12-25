@@ -17,7 +17,7 @@ async function fixture(t: test.TestContext) {
   await runChecked("ffmpeg", ["-v", "error", "-f", "lavfi", "-i",
     "testsrc2=s=960x640:d=4:r=4", "-vf", "setsar=3/2", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-y", video],
     { timeoutMs: 30_000 });
-  const app = await openUrma(loadConfig({ URMA_DATA_DIR: path.join(directory, "data"), URMA_LOCAL_ROOTS: directory }));
+  const app = await openUrma(loadConfig({ URMA_STRUCTURED_OUTPUT: "1", URMA_DATA_DIR: path.join(directory, "data"), URMA_LOCAL_ROOTS: directory }));
   const server = buildMcpServer(app.evidence, app.store, app.blobs, app.config);
   const client = new Client({ name: "navigation-precision-test", version: "1" });
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();

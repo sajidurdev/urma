@@ -1,4 +1,5 @@
 import { UrmaError } from "../core/errors.js";
+import { primaryVideoStream } from "../core/video-stream.js";
 import type { FiniteTimeline, TimelineBasis } from "../core/model.js";
 
 export type TimelineValidationBudget = Readonly<{
@@ -101,7 +102,7 @@ export function validateProgressiveProbe(
   const streams = Array.isArray(probe.streams)
     ? probe.streams.filter(record)
     : [];
-  const video = streams.find((stream) => stream.codec_type === "video");
+  const video = primaryVideoStream(streams);
   const candidates = [format.duration, video?.duration]
     .map((value) => Number(value))
     .filter((value) => Number.isFinite(value) && value > 0);

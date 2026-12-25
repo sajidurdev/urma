@@ -376,7 +376,9 @@ async function localRootsCheck(config: UrmaConfig): Promise<DoctorCheck> {
   if (config.localRoots.length === 0) {
     return success(
       "Local roots",
-      "disabled (URMA_LOCAL_ROOTS is unset or empty)",
+      config.anyLocalFolder
+        ? "any folder on this computer (set URMA_LOCAL_ROOTS to limit it)"
+        : "turned off (URMA_LOCAL_ROOTS is empty)",
     );
   }
   try {

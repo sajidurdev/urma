@@ -47,68 +47,110 @@ You need:
 - An MCP client that starts local servers over standard input/output (stdio).
   Visual questions also require a client and model that can read tool images.
 
-1. In your terminal, install Urma. You don't need to clone the repository.
+### 1. Install
 
-   ```sh
-   npx -y urma-mcp@latest setup
-   ```
+Run this in your terminal with your AI app's name at the end:
 
-   Setup installs and verifies Urma, FFmpeg, ffprobe, and yt-dlp. It prints the
-   **Node executable** and **launcher** paths needed by your client.
+```sh
+npx -y urma-mcp@latest setup codex
+```
 
-2. In your MCP client's configuration, add a local server. For clients using
-   `mcpServers` JSON, merge this entry into the existing configuration:
+Names include `claude-code`, `claude-desktop`, `codex`, `cursor`, `vscode`,
+`gemini-cli`, and `windsurf`. With no name, setup installs Urma and
+lists the apps it found.
 
-   ```json
-   {
-     "mcpServers": {
-       "urma": {
-         "command": "/absolute/path/to/node",
-         "args": ["/absolute/path/to/Urma/launcher-v1.mjs"],
-         "env": {
-           "URMA_DATA_DIR": "/absolute/path/to/Urma"
-         }
-       }
-     }
-   }
-   ```
+Or tell your AI agent: "Install Urma for yourself with
+`npx -y urma-mcp@latest setup` and your app's name."
 
-   Replace `command` and the launcher argument with the paths printed by setup.
-   Set `URMA_DATA_DIR` to the folder containing the launcher. On Windows, escape
-   backslashes in JSON, for example `C:\\Users\\you\\AppData\\Local\\Urma`.
-   For other configuration formats, enter the same command, argument, and
-   environment variable in a local stdio server entry. Your client's documentation
-   identifies its configuration location.
+The first run downloads about 200 MB and takes a minute or two. Only the app you name
+is changed. For another app, run it again with that name.
 
-3. Save the configuration and restart your client. Check that it lists
-   `inspect_video`, `search_transcript`, `read_transcript`, `get_overview`, and `get_frames`.
-4. Give your agent a public video URL and a question, such as the [example](#example).
-   For a local file, [allow its folder](#local-videos) first.
+### 2. Restart and try it
+
+Restart your AI app, then give it a public video URL and a question, such as the
+[example](#example). For a video on your computer, give its full path. If the
+app lists its tools, look for `inspect_video`, `search_transcript`, `read_transcript`,
+`get_overview`, and `get_frames`.
+
+> [!NOTE]
+> Installing Urma lets your AI app open any video on this computer. Pictures and
+> captions from a video go to that app. You can [limit it to certain folders](#local-videos).
 
 `@latest` selects the newest published npm release. See
 [GitHub Releases](https://github.com/sajidurdev/urma/releases) and
 [npm versions](https://www.npmjs.com/package/urma-mcp?activeTab=versions) for
 published versions.
 
-### Optional JSON registration
+### Connect an app by hand
 
-Setup can write the client entry instead of configuring it manually. Replace
-this placeholder with the absolute path to your client's actual JSON file:
+Every app starts Urma the same way. Most take this entry in their MCP
+configuration. `--prefer-offline` lets Urma start when npm cannot be reached:
+
+```json
+{
+  "mcpServers": {
+    "urma": {
+      "command": "npx",
+      "args": ["-y", "--prefer-offline", "urma-mcp@latest"]
+    }
+  }
+}
+```
+
+For Codex, add this to `~/.codex/config.toml`. The longer timeouts cover a slow
+first start and long videos:
+
+```toml
+[mcp_servers.urma]
+command = "npx"
+args = ["-y", "--prefer-offline", "urma-mcp@latest"]
+startup_timeout_sec = 60
+tool_timeout_sec = 600
+```
+
+ChatGPT on the web cannot start local servers, so it cannot use Urma.
+
+If you connect an app before running setup, Urma's tools reply with the setup
+command until you run it.
+
+### If an app cannot start `npx`
+
+Some desktop apps, especially on macOS, do not see the `PATH` your terminal uses.
+Give them full paths instead. `node -p process.execPath` prints the Node path, and
+the launcher is in the [installation directory](#storage-and-optional-settings):
+
+```json
+{
+  "mcpServers": {
+    "urma": {
+      "command": "/absolute/path/to/node",
+      "args": ["/absolute/path/to/Urma/launcher-v1.mjs"],
+      "env": {
+        "URMA_DATA_DIR": "/absolute/path/to/Urma"
+      }
+    }
+  }
+}
+```
+
+On Windows, escape backslashes in JSON, for example
+`C:\\Users\\you\\AppData\\Local\\Urma`. Use the same Node that ran setup.
+
+Setup can also write this entry into a JSON file you name. It preserves unrelated
+entries and updates Urma's command, arguments, and `env.URMA_DATA_DIR`:
 
 ```sh
 npx -y urma-mcp@latest setup --client generic --config "/absolute/path/to/mcp.json"
 ```
 
-Setup preserves unrelated entries and updates Urma's command, arguments, and
-`env.URMA_DATA_DIR`. Restart the client afterward. A registration failure is
-reported separately from installation; a healthy runtime can still be connected
-manually.
+A registration failure is reported separately from installation; a healthy
+runtime can still be connected manually.
 
 ## Architecture
 
 ![Urma request flow from the MCP server through source resolution, acquisition, the evidence store, and the Safe Proxy](https://raw.githubusercontent.com/sajidurdev/urma/main/assets/urma-architecture.png)
 
-1. `inspect_video` resolves an allowed local file or a public URL and pins the investigation to a source revision. Local access and network access have separate boundaries. Remote requests from yt-dlp and FFmpeg tools pass through the local Safe Proxy.
+1. `inspect_video` resolves a local file or a public URL and pins the investigation to a source revision. Local access and network access have separate boundaries. Remote requests from yt-dlp and FFmpeg tools pass through the local Safe Proxy.
 2. The evidence service checks the cache before acquiring captions or decoding requested frames. SQLite stores source, investigation, and observation records. The blob store retains verified artifact bytes by content hash.
 3. The MCP server returns caption matches or visual samples with timestamps, gaps, and resource links. An investigation can read the artifacts it has been shown. The client interprets the returned evidence.
 
@@ -118,9 +160,14 @@ Set environment variables in your client's Urma `env` entry, then restart the cl
 
 ### Local videos
 
-Local access is disabled by default. Add `URMA_LOCAL_ROOTS` with the absolute
-paths of allowed folders. Separate multiple paths with `;` on Windows or `:`
-on macOS/Linux. Merge this macOS/Linux example into `env`, keeping `URMA_DATA_DIR`:
+Urma can open any video on your computer, so there is nothing to set up. It never
+changes your files, and it refuses photos, documents and other files that are not
+video or audio, even if they are renamed. Network paths are blocked.
+
+To limit Urma to certain folders, add `URMA_LOCAL_ROOTS` with their absolute paths.
+Set it to an empty value to turn local videos off. Separate multiple paths with `;` on
+Windows or `:` on macOS/Linux. Merge this macOS/Linux example into `env`, creating it
+if the entry has none:
 
 ```json
 {
@@ -132,7 +179,7 @@ On Windows, a single folder could be `"URMA_LOCAL_ROOTS": "C:\\Users\\you\\Video
 Urma checks resolved symlink and junction targets as well as the supplied path.
 
 For `demo.mp4`, Urma looks beside the video for `demo.vtt`, then `demo.srt`.
-These caption files must also be inside an allowed folder. Embedded SubRip,
+If you limit folders, these caption files must be inside them too. Embedded SubRip,
 WebVTT, and `mov_text` text subtitles are supported; bitmap subtitles are not.
 A caption file takes priority over embedded tracks unless the agent selects a track.
 
@@ -150,7 +197,7 @@ To choose another directory, set `URMA_DATA_DIR` or run:
 npx -y urma-mcp@latest setup --data-dir "/absolute/path/to/Urma"
 ```
 
-Use the same directory in your MCP configuration. It must be
+Setup adds that directory to the apps you name. If you connect one by hand, set `URMA_DATA_DIR` in its `env`. The directory must be
 user-owned and local; network and UNC installation directories are unsupported.
 
 - `URMA_ALLOW_UNC=1` or `true` permits UNC video inputs within allowed roots.
@@ -158,6 +205,9 @@ user-owned and local; network and UNC installation directories are unsupported.
 - `URMA_DEBUG=1` or `true` enables diagnostics on stderr. `URMA_DEBUG_FILE` also
   appends JSONL logs to a file when debugging is enabled. Review logs before sharing.
 - `URMA_FONT` optionally selects a font file for image labels and coordinate rulers.
+- `URMA_STRUCTURED_OUTPUT=1` or `true` returns typed `structuredContent` with
+  output schemas, for programs that parse results. Leave it unset for agents:
+  some clients then show the model the data and drop the images.
 
 ### Acquisition limits
 
@@ -172,6 +222,11 @@ Override these settings with positive integers. Byte settings use bytes;
 | `URMA_MAX_REMOTE_ACQUISITION_WALL_MS` | 180,000 (3 minutes) |
 | `URMA_MAX_FRAME_SCHEDULE_PAGE_TARGETS` | 12; cannot exceed 12 |
 | `URMA_MAX_FRAME_SCHEDULE_TARGETS` | 120 |
+
+Urma reads local videos where they are and does not copy them. If a video is
+changed, moved, or deleted after it is opened, Urma says so and the agent has to
+open it again, so results from two versions are never mixed. Wait for a recording
+or export to finish before opening it. Your file is never changed or removed.
 
 Inline images have a fixed 8 MiB response limit; resource reads have a fixed
 32 MiB limit. See [tool-specific limits](https://github.com/sajidurdev/urma/blob/main/docs/TOOLS.md#limits-and-errors)
@@ -188,7 +243,7 @@ for caption, sampling, and analysis bounds.
   are best effort. yt-dlp support alone does not guarantee Urma compatibility.
   For Loom, the first exact frame can download a complete copy, subject to the
   [acquisition limits](#acquisition-limits).
-- **Local videos:** regular files within explicitly allowed folders, with
+- **Local videos:** regular files on this computer, or only in folders you choose, with
   matching caption files or supported embedded text subtitles.
 - **Unsupported sources:** live or upcoming streams, playlists of multiple
   videos, private or login-required videos, paid access, and DRM-protected media.
@@ -208,11 +263,11 @@ sent to a model service. Urma is intended for one trusted local user; see the
 
 Run setup again to update Urma, then restart your MCP client. Running servers
 keep their selected version; a failed update leaves the previous installation
-selected. Normal server startup does not download tools or check for updates.
+selected. Starting Urma does not download tools or check for updates.
 
-If the client does not list Urma, check its configuration location and the absolute
-Node and launcher paths. Use the paths printed by setup to check the installed
-version or run `doctor`. For a custom data directory, set `URMA_DATA_DIR` first,
+If the client does not list Urma, restart it and check its `urma` entry. Use the
+Node and launcher paths [described above](#if-an-app-cannot-start-npx) to check the
+installed version or run `doctor`. For a custom data directory, set `URMA_DATA_DIR` first,
 and use the same environment settings as your MCP client.
 
 In a macOS or Linux shell, replace the paths and run:
@@ -246,6 +301,7 @@ steps, and sanitized doctor output or setup error. Report vulnerabilities
 - [Tool reference](https://github.com/sajidurdev/urma/blob/main/docs/TOOLS.md): parameters, results, limits, and evidence semantics.
 - [Contributing](https://github.com/sajidurdev/urma/blob/main/.github/CONTRIBUTING.md): development, testing, and engineering constraints.
 - [Security](https://github.com/sajidurdev/urma/blob/main/.github/SECURITY.md): reporting, trust boundaries, and limitations.
+- [Changelog](https://github.com/sajidurdev/urma/blob/main/CHANGELOG.md): what changed in each version.
 - [GitHub Releases](https://github.com/sajidurdev/urma/releases): published release notes and assets.
 
 ## License

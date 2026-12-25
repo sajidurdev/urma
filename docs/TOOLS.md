@@ -25,9 +25,29 @@ Replace the example references with values returned by your calls; the time
 examples assume a video at least 30 seconds long. `investigationRef` is required
 for every tool after inspection. Cursors accept up to 1,024 characters.
 
+## What results look like
+
+Each result is one compact JSON text block, followed by any images. Every
+client shows both to its model, which is not true of `structuredContent`: some
+clients then drop the images. Times are milliseconds. For example, a discovery
+returns:
+
+```json
+{"investigationRef":"urma:investigation:…","framesMs":[45000,312333],"panel":true,
+ "discovery":{"selection":"changes","changeTimesMs":[14000,23000,45000,312333],"notShown":2}}
+```
+
+`framesMs` is in image order. Transcript cues are `start-end text` strings.
+Fields that would be empty or false are left out. `discover` returns one panel
+unless `presentation` asks for individual frames.
+
+Programs that need typed results can set `URMA_STRUCTURED_OUTPUT=1`. Results
+then use `structuredContent` with output schemas, keep the fields described
+below, link every panel cell, and default to individual frames.
+
 ## `inspect_video`
 
-Open a public URL, an allowed local file, or a returned `sourceRef`:
+Open a public URL, a local file, or a returned `sourceRef`:
 
 ```json
 { "source": "/absolute/path/to/demo.mp4" }
@@ -44,8 +64,13 @@ See [supported sources](../README.md#supported-sources-and-limitations).
 Each inspection creates an investigation pinned to a snapshot. Later calls
 keep that snapshot even if another inspection refreshes the source. For a known
 remote URL or `sourceRef`, `reuse` opens the latest saved snapshot; `refresh`
-resolves it again. A direct local path is always checked and pinned again.
+resolves it again. A direct local path is always checked again.
 A local `sourceRef` with `reuse` reopens its saved snapshot without rereading the path.
+
+A local video is read in place, not copied. Urma checks its size, modified time, and
+sampled content before and after every read. If the file was changed, moved, or deleted,
+calls that need it fail with `SOURCE_UNAVAILABLE`; inspect it again and use the new
+investigation. Captions and frames already returned stay available.
 Frames can be requested immediately; captions and overviews are optional.
 
 ### Caption tracks
@@ -92,7 +117,17 @@ Find literal text in one caption track:
 
 Matching uses Unicode NFKC normalization, ignores case, and treats separators as
 spaces. `phrase` finds a normalized substring; `terms` requires every normalized
-term as a substring within the same cue. There is no semantic ranking.
+term as a substring. Both look within one cue, and across two adjacent cues when a
+match runs over the boundary; such a hit covers both. There is no semantic
+ranking.
+
+A query with no exact match is tried again ignoring the marks Unicode collation
+treats as optional in the track's language, such as accents or vowel points.
+Marks that change a letter, such as vowel signs, still count. In tracks written
+without spaces between words, spaces and line breaks are ignored.
+
+Rolling captions, such as YouTube automatic captions saved as VTT or SRT, repeat
+each line in several cues. Urma keeps each line once.
 
 Single-query hits contain cue text, timestamps, and up to one adjacent cue on
 each side. Batch queries are matched separately, then overlapping spans are
@@ -312,15 +347,38 @@ and very low-quality encodes can report changes that are only compression noise.
 | --- | --- | --- |
 | `many-changes` | More changes than `maxFrames` can cover. | Narrow the range or add `excludeRegions`. |
 | `mostly-changing` | More than half of the range is moving. | Narrow the range or add `excludeRegions`. |
-| `range-too-long` | Comparing every frame would take too long, so keyframes are sampled. | Narrow the range. |
+| `range-too-long` | Comparing every frame would take too long, so keyframes spread over the range are sampled. | Narrow the range. |
 | `keyframes-requested` | `keyframeAssist` was set. | Omit it. |
 
 A sampled survey can miss a change that appears and reverts between samples.
+Its candidates are the largest change in each equal part of the range, so the frames
+cover all of it. `changeTimesMs` then lists only those candidates; one with
+`exactFrame: false` changed somewhere between two samples.
 `survey.largestGapMs` is the longest span without a sample.
 
-Candidates are ranked by how much of the frame changed and returned in time
-order. `candidateCount` and `omittedCandidateCount` show what the budget left
-out. Each candidate reports:
+How long a range can be depends on the computer, the resolution, and the content;
+a scan takes up to 40 seconds. On a 12-thread desktop, 20 minutes of 1080p at 30
+frames per second took about 20 seconds. For every change in a longer video, scan
+it in consecutive ranges.
+
+Otherwise candidates are ranked by how much of the frame changed. They are returned in
+time order. `candidateCount` and `omittedCandidateCount` show what the budget left
+out. When every frame was compared, `changeTimesMs` lists the time of every change
+found, so any of them can be requested with `points`.
+
+#### Edited and camera footage
+
+Moving content has no still states to compare. When the every-frame pass finds
+two or more cuts in it, spaced at least a second apart on average, `selection`
+is `shots` instead of `changes`. `shots.startsMs` lists where each shot begins,
+including the first (up to 500 of `shots.count`), and the returned frames are
+at `shots.frameTimesMs`: the middle of each shot. With more shots than the budget,
+each equal part of the range shows its longest shot. With frames to spare, long
+shots get more than one, so their progress shows. `candidates` is empty. A cut
+is a large jump from the frame before, three times the recent average, so camera
+motion does not count. Fades and dissolves may not be found.
+
+Each candidate reports:
 
 - `observedPresentationTimeMs`: the first analyzed frame showing the change.
 - `comparedFromPresentationTimeMs`: the earlier frame it was compared with.
@@ -413,11 +471,11 @@ None of these reports establishes continuous visual coverage.
 [Configurable acquisition and schedule limits](../README.md#acquisition-limits)
 bound media work. Inline image responses are limited to 8 MiB and resource reads
 to 32 MiB; oversized state resources fail rather than returning truncated JSON.
-Embedded captions and visual analysis have 15-second deadlines or the smaller
-media timeout. Long inputs can still require substantial decoding or demuxing.
+Discovery has a 40-second deadline, and embedded captions and other visual
+analysis 15 seconds, or the smaller media timeout. Long inputs can still require substantial decoding or demuxing.
 
 Visual analysis runs at most two jobs at a time and accepts input frames up to
-8,388,608 pixels. An analysis error or cancellation before presentation records
+35,651,584 pixels (8192 × 4352). An analysis error or cancellation before presentation records
 no new observations. These limits do not cap total process memory.
 
 Tool execution failures return `isError: true` with a JSON text object containing

@@ -8,6 +8,8 @@ import { chooseDataRoot } from "./distribution/paths.js";
 export type UrmaConfig = Readonly<{
   dataDir: string;
   localRoots: readonly string[];
+  /** Any folder on this computer, because no folders were chosen. */
+  anyLocalFolder?: boolean;
   allowUnc: boolean;
   ffmpeg: string;
   ffprobe: string;
@@ -25,6 +27,7 @@ export type UrmaConfig = Readonly<{
     }>;
   }>;
   debug: boolean;
+  structuredOutput: boolean;
   limits: Readonly<{
     subprocessStdoutBytes: number;
     subprocessStderrBytes: number;
@@ -131,6 +134,8 @@ export function loadConfig(
         : environment.URMA_RUNTIME_DATA_DIR_V1 ?? runtime.root,
     ),
     localRoots: roots,
+    // Set but empty is a deliberate "none", not "no preference".
+    anyLocalFolder: environment.URMA_LOCAL_ROOTS === undefined,
     allowUnc: booleanEnv(environment.URMA_ALLOW_UNC),
     ffmpeg: runtime === undefined
       ? environment.URMA_FFMPEG ?? "ffmpeg"
@@ -143,6 +148,8 @@ export function loadConfig(
       : path.resolve(environment.URMA_RUNTIME_YTDLP_V1 as string),
     ...(runtime === undefined ? {} : { runtime }),
     debug: booleanEnv(environment.URMA_DEBUG),
+    // Typed results for programs. Agents read the default text, which every client shows with images.
+    structuredOutput: booleanEnv(environment.URMA_STRUCTURED_OUTPUT),
     limits: {
       subprocessStdoutBytes: 32 * 1024 * 1024,
       subprocessStderrBytes: 2 * 1024 * 1024,

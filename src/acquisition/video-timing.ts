@@ -166,10 +166,22 @@ function buildCoverage(
   };
 }
 
+/** Matroska's per-track DURATION tag, written as HH:MM:SS.nnnnnnnnn */
+function parseClockDuration(tags: unknown): Rational | null {
+  if (typeof tags !== "object" || tags === null) return null;
+  const value = (tags as Record<string, unknown>).DURATION;
+  if (typeof value !== "string") return null;
+  const match = /^(\d{1,4}):([0-5]\d):([0-5]\d)(?:\.(\d{1,9}))?$/u.exec(value.trim());
+  if (!match) return null;
+  const seconds = BigInt(match[1]!) * 3600n + BigInt(match[2]!) * 60n + BigInt(match[3]!);
+  return parseDecimal(`${seconds}.${match[4] ?? "0"}`);
+}
+
 /** Parse retained presentation-time coverage from the selected video stream */
 export function parseVideoStreamCoverage(
   stream: Readonly<Record<string, unknown>>,
   containerStartTime: unknown,
+  containerDuration?: unknown,
 ): VideoPtsCoverage | null {
   if (typeof containerStartTime !== "string") return null;
   const normalizedContainerStartTime = containerStartTime.trim();
@@ -224,7 +236,10 @@ export function parseVideoStreamCoverage(
       : null;
   // Without a presentation origin, the source start is unknown; do not assume zero
   const start = preciseStart ?? parseDecimal(stream.start_time);
-  const duration = preciseDuration ?? parseDecimal(stream.duration);
+  // Matroska and WebM report no per-stream duration: use the track's DURATION tag, then the container's.
+  // The presentation origin must still come from the stream itself.
+  const duration = preciseDuration ?? parseDecimal(stream.duration) ??
+    parseClockDuration(stream.tags) ?? parseDecimal(containerDuration);
   if (
     start === null ||
     duration === null ||

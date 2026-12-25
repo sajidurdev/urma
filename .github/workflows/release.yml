@@ -691,10 +691,14 @@ jobs:
         run: |
           set -euo pipefail
           TAG="v${VERSION}"
+          # The CHANGELOG.md section for this version; a release candidate uses the version it leads to.
+          NOTES="$(awk -v version="${VERSION%%-*}" '/^## / { found = ($2 == version); next } found' CHANGELOG.md)"
           RELEASE_ARGS=(
             --verify-tag
             --title "Urma ${VERSION}"
-            --notes "Published ${PACKAGE_NAME}@${VERSION} with npm dist-tag ${DIST_TAG}."
+            --notes "${NOTES}
+
+            Published ${PACKAGE_NAME}@${VERSION} with npm dist-tag ${DIST_TAG}."
           )
           if [ "$RELEASE_TYPE" = "rc" ]; then
             RELEASE_ARGS+=(--prerelease)
@@ -711,3 +715,29 @@ jobs:
           else
             gh release create "$TAG" "${RELEASE_ARGS[@]}" "$TARBALL" "$DIGEST_FILE"
           fi
+
+      - name: Publish server metadata to the MCP Registry
+        if: ${{ needs.checks_and_pack.outputs.release_type == 'stable' }}
+        shell: bash
+        env:
+          VERSION: ${{ needs.checks_and_pack.outputs.version }}
+          # Pinned release and the SHA-256 of its Linux x64 archive
+          MCP_PUBLISHER_VERSION: v1.8.21
+          MCP_PUBLISHER_SHA256: ca2e5b24e8fc2718be4bb58ab086b39b7d60c79840c24b2057bc3f36d6ab2a59
+        run: |
+          set -euo pipefail
+          if curl -fs -o /dev/null "https://registry.modelcontextprotocol.io/v0.1/servers/io.github.sajidurdev%2Furma/versions/${VERSION}"; then
+            echo "The MCP Registry already lists ${VERSION}"
+            exit 0
+          fi
+          ARCHIVE=mcp-publisher_linux_amd64.tar.gz
+          curl -fsSL -o "$RUNNER_TEMP/$ARCHIVE" "https://github.com/modelcontextprotocol/registry/releases/download/${MCP_PUBLISHER_VERSION}/${ARCHIVE}"
+          echo "${MCP_PUBLISHER_SHA256}  $RUNNER_TEMP/$ARCHIVE" | sha256sum --check
+          tar -xzf "$RUNNER_TEMP/$ARCHIVE" -C "$RUNNER_TEMP" mcp-publisher
+          "$RUNNER_TEMP/mcp-publisher" login github-oidc
+          # The registry verifies the npm package, which can take a moment to become visible
+          for attempt in 1 2 3 4 5; do
+            if "$RUNNER_TEMP/mcp-publisher" publish; then exit 0; fi
+            sleep $((attempt * 15))
+          done
+          exit 1

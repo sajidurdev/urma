@@ -113,7 +113,7 @@ const deduplication = z.object({
 const presentationMs = z.number().nonnegative().max(Number.MAX_SAFE_INTEGER);
 const box = z.object({ x: z.number().min(0).max(100), y: z.number().min(0).max(100), w: z.number().min(0).max(100), h: z.number().min(0).max(100) });
 const discovery = z.object({
-  policy: z.literal("visual-transition-v3"),
+  policy: z.literal("visual-transition-v5"),
   semanticInterpretation: z.literal(false), continuousObservation: z.literal(false),
   coordinateSpace: z.literal("individual-displayed-source"),
   interval, analysis: analysisDimensions,
@@ -124,10 +124,14 @@ const discovery = z.object({
   survey: z.object({ mode: z.enum(["every-frame", "decoded-stride", "keyframes"]), stillNoise: z.number().positive().max(1).nullable(),
     samples: z.number().int().nonnegative().max(240).nullable(), strideMs: presentationMs.nullable(), largestGapMs: presentationMs.nullable(),
     busyIntervals: z.array(z.object({ startMs: presentationMs, endMs: presentationMs })).max(5).nullable(), busyMs: presentationMs.nullable(),
-    flaggedIntervals: z.number().int().nonnegative().max(239),
+    flaggedIntervals: z.number().int().nonnegative().max(2001),
     fallbackReason: z.enum(["many-changes", "mostly-changing", "range-too-long", "keyframes-requested"]).nullable(),
     suggestedExcludeRegion: cropCoordinates.nullable() }),
-  candidateCount: z.number().int().nonnegative().max(479), omittedCandidateCount: z.number().int().nonnegative().max(479),
+  candidateCount: z.number().int().nonnegative().max(2001), omittedCandidateCount: z.number().int().nonnegative().max(2001),
+  selection: z.enum(["changes", "shots"]),
+  shots: z.object({ count: z.number().int().min(1).max(2001), startsMs: z.array(presentationMs).max(500),
+    frameTimesMs: z.array(ms).max(12) }).nullable(),
+  changeTimesMs: z.array(ms).max(479),
   candidates: z.array(z.object({ requestedAtMs: ms, observedPresentationTimeMs: presentationMs,
     comparedFromPresentationTimeMs: presentationMs, exactFrame: z.boolean(), changedPixelRatio: z.number().min(0).max(1),
     largestRegion: box.extend({ changedPixelRatio: z.number().min(0).max(1), suggestedCrop: box }).nullable() })).max(12),
@@ -539,9 +543,26 @@ const framesSelectionInput = z.xor([
   }),
 ], {
   // Without this the union reports only "Invalid input".
-  error: (issue) => issue.code === "invalid_union"
-    ? issue.errors.flat().find((nested) => removedOptionMessages.has(nested.message))?.message
-    : undefined,
+  error: (issue) => {
+    if (issue.code !== "invalid_union") return undefined;
+    const removed = issue.errors.flat().find((nested) => removedOptionMessages.has(nested.message))?.message;
+    if (removed !== undefined) return removed;
+    // Say which field is wrong, so the calling model can correct itself instead of guessing.
+    const input = (issue.input ?? {}) as Record<string, unknown>;
+    if (input.request === undefined && input.cursor === undefined) {
+      return "Provide an explicit request or a cadence continuation cursor";
+    }
+    if (input.request !== undefined && input.cursor !== undefined) {
+      return "A continuation cursor must be used without a new request";
+    }
+    const problems = (issue.errors[input.request === undefined ? 1 : 0] ?? []).slice(0, 3).map((nested) => {
+      const path = nested.path.map(String).join(".");
+      return path === "request.kind"
+        ? "request.kind must be one of points, burst, cadence, refine, discover"
+        : `${path || "request"}: ${nested.message}`;
+    });
+    return problems.length > 0 ? problems.join("; ") : undefined;
+  },
 });
 
 export const framesInput = framesBaseInput.and(framesSelectionInput).superRefine((value, context) => {

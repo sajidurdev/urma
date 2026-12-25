@@ -13,6 +13,7 @@ import path from "node:path";
 import test from "node:test";
 import { openUrma } from "../../src/app.js";
 import { loadConfig } from "../../src/config.js";
+import { UrmaError } from "../../src/core/errors.js";
 import { Ffmpeg } from "../../src/subprocess/ffmpeg.js";
 import { runChecked } from "../../src/subprocess/runner.js";
 import { parseLocalSnapshot } from "../../src/sources/local.js";
@@ -56,7 +57,7 @@ async function frameBytes(
   return await readFile(output);
 }
 
-test("local investigations consume pinned video and sidecar snapshots after path replacement", async (t) => {
+test("an old investigation never mixes in a replaced video, and keeps its frames and captions", async (t) => {
   const directory = await mkdtemp(path.join(os.tmpdir(), "urma-local-immutability-"));
   const video = path.join(directory, "video.mp4");
   const original = path.join(directory, "original.mp4");
@@ -91,11 +92,11 @@ test("local investigations consume pinned video and sidecar snapshots after path
       .localSnapshot,
   );
   assert(pinned);
-  const pinnedVideo = await app.blobs.read(
-    pinned.video.artifactId,
-    pinned.video.blobPath,
-    64 * 1024 * 1024,
-  );
+  const oldRequest = {
+    investigationRef: first.investigationRef,
+    request: { kind: "points" as const, timesMs: [1_000] },
+  };
+  await app.evidence.getFrames(oldRequest);
   const originalPathStat = await stat(video);
 
   await writeFile(video, await readFile(replacement));
@@ -103,10 +104,18 @@ test("local investigations consume pinned video and sidecar snapshots after path
   const replacedPathStat = await stat(video);
   assert.equal(Math.round(replacedPathStat.mtimeMs), Math.round(originalPathStat.mtimeMs));
 
-  const oldFrames = await app.evidence.getFrames({
+  const changed = (error: unknown) =>
+    error instanceof UrmaError && error.code === "SOURCE_UNAVAILABLE" && error.detail.reason === "local-file-changed";
+  await assert.rejects(app.evidence.getFrames({
     investigationRef: first.investigationRef,
-    request: { kind: "points", timesMs: [1_000] },
-  });
+    request: { kind: "points", timesMs: [2_000] },
+  }), changed);
+  await assert.rejects(app.evidence.getOverview({ investigationRef: first.investigationRef }), changed);
+  await assert.rejects(app.evidence.getFrames({
+    investigationRef: first.investigationRef,
+    request: { kind: "discover", budget: 2 },
+  }), changed);
+  const oldFrames = await app.evidence.getFrames(oldRequest);
   const oldFrame = app.store
     .listArtifacts(first.sourceRef, first.source.snapshotRevision)
     .find((artifact) => artifact.kind === "frame");
@@ -119,10 +128,6 @@ test("local investigations consume pinned video and sidecar snapshots after path
   assert.notDeepEqual(
     await app.blobs.read(oldFrame.artifactId, oldFrame.blobPath, 8 * 1024 * 1024),
     await frameBytes(app, replacement, "expected-replacement"),
-  );
-  assert.deepEqual(
-    await app.blobs.read(pinned.video.artifactId, pinned.video.blobPath, 64 * 1024 * 1024),
-    pinnedVideo,
   );
 
   const oldCaption = await app.evidence.searchTranscript({
@@ -202,6 +207,8 @@ test("identical local sources reuse bytes without sharing frame or caption prove
   await makeVideo(seed, "blue");
   await copyFile(seed, videoA);
   await copyFile(seed, videoB);
+  const now = new Date();
+  for (const file of [videoA, videoB]) await utimes(file, now, now);
   const app = await openUrma(
     loadConfig({
       URMA_DATA_DIR: path.join(directory, "data"),

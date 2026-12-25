@@ -1,4 +1,5 @@
 import { mkdtemp, rm } from "node:fs/promises";
+import { primaryVideoStream } from "../core/video-stream.js";
 import path from "node:path";
 import type { UrmaConfig } from "../config.js";
 import {
@@ -10,7 +11,7 @@ import { validateFrameCrop, type FrameCrop } from "../core/frame-crop.js";
 import { deterministicRequestKey } from "../core/request-key.js";
 import type { InvestigationRef } from "../core/ids.js";
 import type { ResolvedSource } from "../sources/types.js";
-import { verifyPinnedLocalVideo } from "../sources/local.js";
+import { checkLocalVideo, readLocalVideo } from "../sources/local.js";
 import { Ffmpeg, type SelectedFrameTimestamp } from "../subprocess/ffmpeg.js";
 import { Ffprobe } from "../subprocess/ffprobe.js";
 import { collectBinaryVersions } from "../subprocess/versions.js";
@@ -89,7 +90,7 @@ function targetedDerivativeUnavailable(
 }
 
 function frameExtractorVersion(source: Pick<ResolvedSource, "kind">): string {
-  return source.kind === "local" ? "local-frame-extractor-v3" : "frame-extractor-v2";
+  return source.kind === "local" ? "local-frame-extractor-v3" : "frame-extractor-v3";
 }
 
 export function exactFrameRequestKey(
@@ -195,6 +196,33 @@ export function mediaForGlobalTimestamp(
     coverage,
     transportCacheHit,
   };
+}
+
+const FRAME_JOBS = 4;
+/** Targets further apart than this seek separately: decoding the gap would cost more than a preroll. */
+const CLUSTER_GAP_MS = 3_000;
+const CLUSTER_SPAN_MS = 20_000;
+
+type FrameTarget<Media> = { atMs: number; index: number; media: Media };
+
+/** Group targets that share one media file and sit close enough to be served by one decode pass. */
+function clusterTargets<Media extends { path: string; seekMs: number }>(
+  targets: readonly FrameTarget<Media>[],
+  group: boolean,
+): FrameTarget<Media>[][] {
+  if (!group) return targets.map((target) => [target]);
+  const clusters: FrameTarget<Media>[][] = [];
+  const ordered = [...targets].sort((a, b) =>
+    a.media.path < b.media.path ? -1 : a.media.path > b.media.path ? 1 : a.media.seekMs - b.media.seekMs);
+  for (const target of ordered) {
+    const cluster = clusters.at(-1);
+    const first = cluster?.[0], last = cluster?.at(-1);
+    if (cluster && first && last && first.media.path === target.media.path &&
+      target.media.seekMs - last.media.seekMs <= CLUSTER_GAP_MS &&
+      target.media.seekMs - first.media.seekMs <= CLUSTER_SPAN_MS) cluster.push(target);
+    else clusters.push([target]);
+  }
+  return clusters;
 }
 
 export class FrameAcquirer {
@@ -391,10 +419,7 @@ export class FrameAcquirer {
     if (source.kind === "local") {
       let pinnedPath: string;
       try {
-        pinnedPath = await verifyPinnedLocalVideo(
-          source.safeMetadata.localSnapshot,
-          this.blobs,
-        );
+        pinnedPath = await checkLocalVideo(source, this.config);
       } catch (error) {
         if (!allowTargetErrors) throw error;
         for (const time of missing) markTargetError(time, error);
@@ -423,16 +448,14 @@ export class FrameAcquirer {
           const streams = Array.isArray(probe.streams)
             ? (probe.streams as Array<Record<string, unknown>>)
             : [];
-          const videoStream = streams.find(
-            (stream) => stream.codec_type === "video",
-          );
+          const videoStream = primaryVideoStream(streams);
           const format = typeof probe.format === "object" &&
               probe.format !== null && !Array.isArray(probe.format)
             ? (probe.format as Record<string, unknown>)
             : {};
           coverage = videoStream === undefined
             ? null
-            : parseVideoStreamCoverage(videoStream, format.start_time);
+            : parseVideoStreamCoverage(videoStream, format.start_time, format.duration);
         } catch (error) {
           if (normalizeError(error).code === "CANCELLED") throw error;
           reprobeError = error;
@@ -454,7 +477,7 @@ export class FrameAcquirer {
         if (!allowTargetErrors) throw error;
         for (const time of missing) markTargetError(time, error);
       } else if (pinnedPath && coverage !== null) {
-        // The verified local snapshot contains the full input, so its first frame
+        // The local file is the full input, so its first frame
         // is a valid answer when a target predates the first video PTS.
         for (const time of missing) {
           if (!isInputRelativeTimestampCovered(coverage, time)) {
@@ -675,24 +698,31 @@ export class FrameAcquirer {
         signal,
       );
 
+      // A frame decoded while the local file changed is dropped before it can be saved.
+      const decode = async <T>(run: () => Promise<T>): Promise<T> =>
+        source.kind === "local" ? await readLocalVideo(source, this.config, run) : await run();
+
       const extractAndStore = async (
         atMs: number,
         media: FrameMedia,
         outputIndex: number,
         frameIndex: number,
+        decoded?: { file: string; selected: SelectedFrameTimestamp },
       ): Promise<void> => {
-        const output = path.join(working, `frame-${outputIndex}.jpg`);
+        const output = decoded?.file ?? path.join(working, `frame-${outputIndex}.jpg`);
         let selectedFrame: SelectedFrameTimestamp | undefined;
-        const cropGeometry = await measureDiagnosticAsync(
+        const onSelected = (selected: SelectedFrameTimestamp) => {
+          const presentationTimeMs = selected.presentationTimeMs + (media.parent
+            ? media.parent.startMs! + media.coverage!.containerStartSeconds * 1000 : 0);
+          if (Number.isFinite(presentationTimeMs) && presentationTimeMs >= 0 && presentationTimeMs <= Number.MAX_SAFE_INTEGER) {
+            selectedFrame = { ...selected, presentationTimeMs };
+          }
+        };
+        if (decoded) onSelected(decoded.selected);
+        const cropGeometry = decoded ? undefined : await measureDiagnosticAsync(
           trace,
           "ffmpegExactFrameExtractionMs",
-          () => ffmpeg.extractJpeg(media.path, media.seekMs, output, signal, crop, (selected) => {
-            const presentationTimeMs = selected.presentationTimeMs + (media.parent
-              ? media.parent.startMs! + media.coverage!.containerStartSeconds * 1000 : 0);
-            if (Number.isFinite(presentationTimeMs) && presentationTimeMs >= 0 && presentationTimeMs <= Number.MAX_SAFE_INTEGER) {
-              selectedFrame = { ...selected, presentationTimeMs };
-            }
-          }),
+          () => decode(() => ffmpeg.extractJpeg(media.path, media.seekMs, output, signal, crop, onSelected)),
           frameIndex,
         );
         await measureDiagnosticAsync(
@@ -756,10 +786,12 @@ export class FrameAcquirer {
         trace?.markFrameStatus(frameIndex, atMs, "succeeded");
       };
 
-      for (const [index, atMs] of extractable.entries()) {
-        const media = mediaFor.get(atMs)!;
+      const extractOne = async (
+        { atMs, media, index }: FrameTarget<FrameMedia>,
+        decoded?: { file: string; selected: SelectedFrameTimestamp },
+      ): Promise<void> => {
         try {
-          await extractAndStore(atMs, media, index, frameIndexForTime(atMs));
+          await extractAndStore(atMs, media, index, frameIndexForTime(atMs), decoded);
         } catch (error) {
           const normalized = normalizeError(error);
           if (!allowTargetErrors || normalized.code === "CANCELLED") {
@@ -773,7 +805,36 @@ export class FrameAcquirer {
           }
           markTargetError(atMs, normalized);
         }
-      }
+      };
+      const targets = extractable.map((atMs, index) => ({ atMs, index, media: mediaFor.get(atMs)! }));
+      // Crops keep the per-frame path: their geometry is read from each extraction.
+      const clusters = clusterTargets(targets, crop === undefined);
+      let next = 0;
+      const worker = async (): Promise<void> => {
+        for (let order = next++; order < clusters.length; order = next++) {
+          const cluster = clusters[order]!;
+          let decoded = new Map<number, { file: string; selected: SelectedFrameTimestamp }>();
+          if (cluster.length > 1) {
+            const directory = await mkdtemp(path.join(working, "window-"));
+            try {
+              decoded = await measureDiagnosticAsync(
+                trace,
+                "ffmpegExactFrameExtractionMs",
+                () => decode(() => ffmpeg.extractJpegWindow(cluster[0]!.media.path, cluster.map((item) => item.media.seekMs), directory, signal)),
+                frameIndexForTime(cluster[0]!.atMs),
+              );
+            } catch (error) {
+              if (normalizeError(error).code === "CANCELLED") throw normalizeError(error);
+              // One bad target must not fail its neighbours: retry each on its own below.
+            }
+          }
+          for (const target of cluster) await extractOne(target, decoded.get(target.media.seekMs));
+        }
+      };
+      // Let every worker finish before the working folder is removed, then report the first failure.
+      const settled = await Promise.allSettled(Array.from({ length: Math.min(FRAME_JOBS, clusters.length) }, worker));
+      const failed = settled.find((outcome) => outcome.status === "rejected");
+      if (failed) throw failed.reason;
     } finally {
       await rm(working, { recursive: true, force: true });
     }

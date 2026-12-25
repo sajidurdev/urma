@@ -138,10 +138,10 @@ export async function createPanel(
     columns: 4,
     rows: Math.ceil(frames.length / 4),
     width: 4 * cellWidth,
-    height: Math.ceil(frames.length / 4) * (frameHeight + (rulers ? CAPTION_HEIGHT : 0)),
+    height: Math.ceil(frames.length / 4) * (frameHeight + CAPTION_HEIGHT),
     cellWidth,
     frameHeight,
-    captionHeight: rulers ? CAPTION_HEIGHT : 0,
+    captionHeight: CAPTION_HEIGHT,
   };
   const font = await fontPath(rulers);
   const filters: string[] = [];
@@ -152,16 +152,11 @@ export async function createPanel(
     const caption = exact
       ? `#${index + 1} ${formatTimestampMs(timesMs[index]!)}`
       : formatTimestampMs(timesMs[index]!);
-    const draw = exact || rulers
-      ? `drawtext=${font ? `fontfile='${escapeFilter(font)}':` : ""}text='${
-        escapeFilter(caption)
-      }':fontcolor=white:fontsize=20:x=(w-text_w)/2:y=${frameHeight}+(h-${frameHeight}-text_h)/2`
-      : `drawtext=${font ? `fontfile='${escapeFilter(font)}':` : ""}text='${
-        escapeFilter(caption)
-      }':fontcolor=white:fontsize=20:box=1:boxcolor=black@0.72:boxborderw=5:x=7:y=7`;
-    const captionPad = exact || rulers
-      ? `,pad=${cellWidth}:${frameHeight + CAPTION_HEIGHT}:0:0:black`
-      : "";
+    // Labels sit under each picture, never over it: titles are usually along the top.
+    const draw = `drawtext=${font ? `fontfile='${escapeFilter(font)}':` : ""}text='${
+      escapeFilter(caption)
+    }':fontcolor=white:fontsize=20:x=(w-text_w)/2:y=${frameHeight}+(h-${frameHeight}-text_h)/2`;
+    const captionPad = `,pad=${cellWidth}:${frameHeight + CAPTION_HEIGHT}:0:0:black`;
     const fit = rulers
       ? `setsar='if(gt(sar,0),sar,1)':max=2147483647,format=yuv444p,scale=w='max(1,round(iw*sar*min(${innerWidth}/(iw*sar),${innerHeight}/ih)))':h='max(1,round(ih*min(${innerWidth}/(iw*sar),${innerHeight}/ih)))',setsar=1,${rulerFilters(font, options.crops?.[index])},pad=${cellWidth}:${frameHeight}:(ow-iw)/2:(oh-ih)/2:black`
       : `setsar=1,scale=${innerWidth}:${innerHeight}:force_original_aspect_ratio=decrease,pad=${cellWidth}:${frameHeight}:(ow-iw)/2:(oh-ih)/2:black`;
@@ -194,13 +189,15 @@ export async function createPanel(
   try {
     const script = scriptDirectory ? path.join(scriptDirectory, "graph.txt") : null;
     if (script) await writeFile(script, filters.join(";"), "utf8");
-    await runChecked(
+    // FFmpeg 7+ reads an option's value from a file with -/name; FFmpeg 8 removed -filter_complex_script.
+    // The older spelling stays as the fallback for FFmpeg 6 (a system ffmpeg in development and CI).
+    const render = (graph: readonly string[]) => runChecked(
       config.ffmpeg,
       [
         "-v",
         "error",
         ...frames.flatMap((frame) => ["-i", frame]),
-        ...(script ? ["-filter_complex_script", script] : ["-filter_complex", filters.join(";")]),
+        ...graph,
         "-map",
         "[out]",
         "-frames:v",
@@ -221,6 +218,15 @@ export async function createPanel(
         label: "ffmpeg",
       },
     );
+    if (!script) await render(["-filter_complex", filters.join(";")]);
+    else {
+      try {
+        await render(["-/filter_complex", script]);
+      } catch (error) {
+        if (!(error instanceof Error && error.message.includes("Unrecognized option '/filter_complex'"))) throw error;
+        await render(["-filter_complex_script", script]);
+      }
+    }
   } finally {
     if (scriptDirectory) await rm(scriptDirectory, { recursive: true, force: true });
   }

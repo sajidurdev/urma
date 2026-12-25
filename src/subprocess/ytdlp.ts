@@ -471,13 +471,17 @@ export class YtDlp {
     const remote = options.remote ?? containsRemoteUrl;
     const proxyUrl = remote ? await ensureRemoteProxy(this.remoteContext) : undefined;
     const nodeExecutable = this.config.runtime?.nodeExecutable ?? process.execPath;
+    // A bare command name is found on PATH by yt-dlp too; its dirname would be the working directory.
+    const ffmpegArgs = path.basename(this.config.ffmpeg) === this.config.ffmpeg
+      ? []
+      : ["--ffmpeg-location", path.dirname(this.config.ffmpeg)];
     return await this.runner(
       this.config.ytdlp,
       hermeticYtDlpArgs(
         args,
         nodeExecutable,
         proxyUrl,
-        ["--ffmpeg-location", path.dirname(this.config.ffmpeg), ...(options.internalArgs ?? [])],
+        [...ffmpegArgs, ...(options.internalArgs ?? [])],
       ),
       {
         signal: options.signal,

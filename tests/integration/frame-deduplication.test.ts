@@ -48,7 +48,7 @@ async function fixture(t: test.TestContext, mode: "uniform" | "blink" | "texture
   await runChecked("ffmpeg", ["-v", "error", "-f", "rawvideo", "-pixel_format", "rgb24", "-video_size", `${width}x${height}`,
     "-framerate", "1000", "-i", input, "-vf", `settb=1/1000,setpts='${pts}'`, "-fps_mode", "vfr",
     "-c:v", "libx264rgb", "-crf", "0", "-g", "999", "-sc_threshold", "0", "-bf", "0", "-video_track_timescale", "1000", "-y", video], { timeoutMs: 30_000 });
-  const app = await openUrma(loadConfig({ URMA_DATA_DIR: path.join(directory, "data"), URMA_LOCAL_ROOTS: directory }));
+  const app = await openUrma(loadConfig({ URMA_STRUCTURED_OUTPUT: "1", URMA_DATA_DIR: path.join(directory, "data"), URMA_LOCAL_ROOTS: directory }));
   const server = buildMcpServer(app.evidence, app.store, app.blobs, app.config), client = new Client({ name: "frame-dedup-test", version: "1" });
   const [a, b] = InMemoryTransport.createLinkedPair(); await Promise.all([client.connect(a), server.connect(b)]);
   t.after(async () => { await client.close(); await server.close(); app.close(); await rm(directory, { recursive: true, force: true }); });

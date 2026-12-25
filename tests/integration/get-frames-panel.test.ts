@@ -102,6 +102,7 @@ test("get_frames panel is bounded, ordered, canonical-resource mapped, and cache
   );
   const app = await openUrma(
     loadConfig({
+    URMA_STRUCTURED_OUTPUT: "1",
       URMA_DATA_DIR: path.join(directory, "data"),
       URMA_LOCAL_ROOTS: directory,
     }),
