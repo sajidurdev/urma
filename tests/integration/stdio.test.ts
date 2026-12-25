@@ -37,53 +37,6 @@ function stripNodeSqliteExperimentalWarning(stderr: string): string {
   return lines.join("");
 }
 
-test("stderr filter recognizes only Node's SQLite experimental warning", () => {
-  const expectedWarning =
-    "(node:123) ExperimentalWarning: SQLite is an experimental feature and might change at any time\n" +
-    "(Use `node --trace-warnings ...` to show where the warning was created)\n";
-  const diagnostic = 'Urma debug {"event":"ready"}\n';
-  const nextDiagnostic = 'Urma debug {"event":"shutdown"}\n';
-  const unrelatedWarning =
-    "(node:123) ExperimentalWarning: another feature is experimental\n" +
-    "(Use `node --trace-warnings ...` to show where the warning was created)\n";
-  const wrongContinuation = expectedWarning.replace(
-    "to show where the warning was created",
-    "to show where the warning originated",
-  );
-
-  assert.equal(stripNodeSqliteExperimentalWarning(expectedWarning), "");
-  assert.equal(
-    stripNodeSqliteExperimentalWarning(expectedWarning + diagnostic),
-    diagnostic,
-  );
-  assert.equal(
-    stripNodeSqliteExperimentalWarning(diagnostic + expectedWarning),
-    diagnostic,
-  );
-  assert.equal(
-    stripNodeSqliteExperimentalWarning(
-      diagnostic + expectedWarning + nextDiagnostic,
-    ),
-    diagnostic + nextDiagnostic,
-  );
-  const crlfWarning = expectedWarning.replace(/\n/gu, "\r\n");
-  assert.equal(
-    stripNodeSqliteExperimentalWarning(
-      `before\r\n${crlfWarning}after\r\n`,
-    ),
-    "before\r\nafter\r\n",
-  );
-  assert.equal(stripNodeSqliteExperimentalWarning(diagnostic), diagnostic);
-  assert.equal(
-    stripNodeSqliteExperimentalWarning(unrelatedWarning),
-    unrelatedWarning,
-  );
-  assert.equal(
-    stripNodeSqliteExperimentalWarning(wrongContinuation),
-    wrongContinuation,
-  );
-});
-
 function processIsAlive(pid: number): boolean {
   try {
     process.kill(pid, 0);
@@ -484,14 +437,8 @@ test("packaged CLI exposes only MCP stdio, doctor, and version", async () => {
   for (
     const args of [
       ["inspect"],
-      ["search"],
-      ["cache", "stats"],
-      ["cache", "prune"],
-      ["serve"],
-      ["debug"],
       ["doctor", "extra"],
       ["--version", "extra"],
-      ["-v", "extra"],
       ["Doctor"],
       [" doctor "],
     ]

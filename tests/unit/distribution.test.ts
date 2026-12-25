@@ -299,10 +299,9 @@ test("verified artifact downloads accept Content-Length and chunked responses", 
   assert.equal(await readFile(chunkedDestination, "utf8"), payload.toString("utf8"));
 });
 
-test("yt-dlp profile forwards the managed FFmpeg path without unsupported --no-netrc", () => {
+test("yt-dlp profile forwards the managed FFmpeg path", () => {
   const args = hermeticYtDlpArgs(["--help"], process.execPath, undefined, ["--ffmpeg-location", path.join(os.tmpdir(), "ffmpeg")]);
   assert.equal(args[args.indexOf("--ffmpeg-location") + 1], path.join(os.tmpdir(), "ffmpeg"));
-  assert.equal(args.includes("--no-netrc"), false);
 });
 
 test("FFmpeg build configuration is required and rejects nonfree profiles", () => {

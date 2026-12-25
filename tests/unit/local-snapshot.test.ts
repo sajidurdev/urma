@@ -58,6 +58,9 @@ test("a large video is told apart by time or sampled content, not by harmless at
   t.after(() => rm(directory, { recursive: true, force: true }));
   const video = path.join(directory, "video.mp4");
   await writeFile(video, Buffer.alloc(8 * 1024 * 1024, 0x41));
+  // File times move in steps of up to 16 ms, so an edit right after creation could keep the same time.
+  const earlier = new Date(Date.now() - 60_000);
+  await utimes(video, earlier, earlier);
   const first = await identifyLocalVideo(video);
   const { atime, mtime } = await stat(video);
 

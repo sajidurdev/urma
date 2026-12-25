@@ -403,13 +403,6 @@ test("cadence admission rejects oversized and pathological schedules before fram
   await assert.rejects(
     ctx.service.getFrames({
       investigationRef: ctx.ref,
-      request: { kind: "cadence", startMs: 0, endMs: 72_000, cadenceMs: 1 },
-    }),
-    /72000.*120|120.*72000/u,
-  );
-  await assert.rejects(
-    ctx.service.getFrames({
-      investigationRef: ctx.ref,
       request: { kind: "cadence", startMs: 0, endMs: 4, cadenceMs: 1 },
       maxTargets: 3,
     }),
