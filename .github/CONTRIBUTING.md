@@ -1,97 +1,104 @@
 # Contributing
 
-Bug fixes, documentation corrections, tests, and improvements within Urma's
-[supported scope](../README.md#supported-sources-and-limitations) are welcome.
-For vulnerabilities, use the [private reporting process](SECURITY.md#report-a-vulnerability).
+Bug fixes, tests, clearer docs and improvements to
+[what Urma supports](../README.md#what-works) are welcome. For security problems, use the
+[private form](SECURITY.md#report-a-vulnerability).
 
-## Development setup
+## Get started
 
-Use Node.js 24 from [`.node-version`](../.node-version) and the exact pnpm version
-in [`package.json`](../package.json). Install `ffmpeg`, `ffprobe`, and `yt-dlp`
-on `PATH`; the FFmpeg build must include `libx264`. Packaged Urma installations
-manage their own native tools and do not add them to your development shell.
-Tests use isolated temporary data and local media; HTTP fixtures need loopback access.
+You need:
 
-From the repository root, install dependencies and run the checks:
+- Node.js 24, as in [`.node-version`](../.node-version).
+- The pnpm version named in [`package.json`](../package.json).
+- `ffmpeg` (with `libx264`), `ffprobe` and `yt-dlp` on your `PATH`. To use other copies,
+  set `URMA_FFMPEG`, `URMA_FFPROBE` and `URMA_YTDLP`.
 
 ```sh
 pnpm install --frozen-lockfile
 pnpm check
 ```
 
-`pnpm check` type-checks and runs the unit and integration suites. To run one
-suite, use `pnpm test:unit` or `pnpm test:integration`; each builds first.
-For package metadata, CI, or release changes, also run:
+`pnpm check` checks the types and runs all tests. To run one part, use `pnpm test:unit` or
+`pnpm test:integration`. If you change the package, CI or release files, also run:
 
 ```sh
 node scripts/validate-metadata.mjs
 node --test scripts/tests/*.test.mjs
 ```
 
-For documentation changes, check links and examples against current behavior.
-Keep setup in the README, tool contracts in the [tool reference](../docs/TOOLS.md),
-and trust boundaries in the [security policy](SECURITY.md). Finish with
-`git diff --check`.
+## How Urma works
 
-## Prepare a change
+![An AI app talks to Urma's MCP server. The evidence service resolves sources, gets media and captions, and saves results. All web traffic goes through the Safe Proxy.](https://raw.githubusercontent.com/sajidurdev/urma/main/assets/urma-architecture.png)
 
-Keep changes focused and follow nearby code and tests. Put coverage in
-[`tests/unit`](../tests/unit) or [`tests/integration`](../tests/integration),
-checking observable behavior and meaningful failure cases. Separate unrelated
-refactors. Explain non-obvious constraints rather than narrating the implementation.
+1. `inspect_video` opens a file or link and ties the investigation to that version of the
+   video.
+2. Other tools use saved results when they can. If not, Urma reads the local file in place,
+   or downloads what it needs through the Safe Proxy.
+3. Details are saved in SQLite. Pictures and captions are saved as files named by their hash.
+4. The result goes back to the AI app, which decides what it means.
 
-Tool arguments, public outputs, source references, timestamps, pagination,
-configuration, and limits are client contracts. Update schemas, projections,
-tests, and the tool reference together when changing them. Preserve existing
-investigations and saved evidence when adding optional features.
+## Make a change
 
-## Engineering invariants
+- Keep each change small, and follow the code around it.
+- Add tests in [`tests/unit`](../tests/unit) or [`tests/integration`](../tests/integration)
+  that check what a user would notice, including failures.
+- Tool inputs, results, settings and limits are used by other programs. When you change one,
+  update its schema, tests and docs together.
+- Add what users will notice to the [changelog](../CHANGELOG.md).
 
-- Keep source identity, snapshot revision, and content hashes distinct. Cache
-  keys include the snapshot and applicable timing/crop contract; equal request
-  parameters alone do not prove equal content.
-- Investigations stay pinned to their snapshots. Pin local video/sidecar bytes;
-  pin remote captions on first successful acquisition. Repair must preserve
-  pinned content rather than silently substitute changed provider data.
-- Keep requested, nominal, and measured timestamps distinct. Verify that
-  acquired media covers the requested times, and keep captions and frames
-  aligned to the source timeline.
-- Count only returned evidence as observed. Preserve crop coordinates and
-  sampling gaps when presenting selected frames.
-- Panels, rulers, hints, and grouping are presentations or analysis. Keep
-  canonical frames and every original observation/resource available. Grouping
-  must not change evidence counts, gaps, authorization, or source identity.
-- Resource authorization belongs to an investigation's returned artifacts.
-  Cache hits and guessed hashes never grant access. Resource reads validate
-  saved bytes and do not reacquire missing evidence or add observations.
-- Bound acquisition, analysis, memory allocations, output, and subprocess work.
-  Cancellation must clean up process trees and temporary files. Shared work
-  stops only when its last observer detaches. Failed work cannot be recorded
-  as a successful acquisition; earlier independently validated outputs may remain.
-- Preserve the meaning of saved data and the documented lifetime of continuation
-  tokens when changing schemas or tool responses.
-- Stage installations separately under one lock, verify them before activation,
-  and replace the active selector atomically. Do not overwrite a running generation
-  or add network acquisition to normal launcher startup.
+### Docs
 
-All acquisition paths must preserve the [file, network, subprocess, and untrusted-content
-boundaries](SECURITY.md#trust-boundaries). Follow existing validation paths when
-adding a source, media format, or analysis option.
+Use plain words and short sentences. Say "AI app" for the program, and "picture" for what a
+person sees. Keep each subject in one place:
 
-## Releases and pull requests
+| Page | Subject |
+| --- | --- |
+| [README](../README.md) | Install and use Urma. |
+| [Setup and settings](../docs/SETUP.md) | Other ways to connect, settings and repair. |
+| [Tool reference](../docs/TOOLS.md) | Tool inputs, results and errors. |
+| [Security](SECURITY.md) | What Urma protects and what it does not. |
 
-Use the [CI workflow](workflows/ci.yml) for supported runtimes and the
-[release workflow](workflows/release.yml) for package qualification and
-publication. When updating native tools, verify that the upstream artifacts
-will be available for future installations. Maintainers coordinate version
-changes and publication.
+Try the commands and links you change.
 
-Pull requests should explain the problem, resulting behavior, and validation.
-Include reproduction steps for fixes and state any check that failed or could
-not run. Keep the final title and description aligned with the submitted change.
+## Rules the code must keep
+
+**Accurate results**
+
+- An investigation always uses one version of a video. Never replace saved content with
+  changed content.
+- Keep the time that was asked for and the time of the actual picture apart.
+- Count only pictures and captions that were returned as seen. Keep crop positions and gaps.
+- Panels, rulers, hints and grouping only change how pictures are shown. The original
+  pictures, times and gaps must stay available.
+- The same request does not mean the same content. Cache keys must include the video's
+  version, and the time and crop where they matter.
+
+**Safety**
+
+- Every file, link and tool must go through the existing [checks](SECURITY.md#trust-boundaries).
+- An investigation can open only what it has returned. Knowing a hash or finding something
+  in the cache gives no access.
+- Reading a saved result must never download it again or count it as seen again.
+- Everything needs a limit: downloads, analysis, memory, output and running programs.
+- Cancelling must stop programs and remove temporary files. Shared work stops only when
+  nobody needs it anymore. Failed work is never saved as a success.
+
+**Updates**
+
+- Keep old saved data and cursors working as documented.
+- Install new versions next to the old one, test them, then switch in one step. Starting
+  Urma must not need the network.
+
+## Pull requests
+
+Explain the problem, what changes, and how you tested it. For a fix, include the steps that
+show the problem. Say so if a check failed or could not run.
+
+[CI](workflows/ci.yml) tests every supported Node.js version. Maintainers choose version
+numbers and publish with the [release workflow](workflows/release.yml). When you update a
+video tool, make sure its download will stay available.
 
 ## License
 
-Contributions are submitted under [Apache License 2.0](../LICENSE), subject to
-its contribution terms. Submit only material you have the right to contribute,
-and retain applicable third-party licenses and attribution notices.
+Contributions use the [Apache License 2.0](../LICENSE). Send only work you have the right
+to share, and keep other people's license notices.

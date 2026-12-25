@@ -5,308 +5,125 @@
   <br /><br />
   <strong>Let your AI agent look inside videos.</strong>
   <br /><br />
-  <a href="#example">Example</a>&nbsp;&nbsp;
-  <a href="#quick-start">Quick start</a>&nbsp;&nbsp;
-  <a href="#architecture">Architecture</a>&nbsp;&nbsp;
-  <a href="#configuration">Configuration</a>&nbsp;&nbsp;
-  <a href="#supported-sources-and-limitations">Supported sources</a>
-  <br /><br />
-  <sub><code>urma-mcp</code> (Model Context Protocol)</sub>
+  <a href="#install">Install</a>&nbsp;&nbsp;
+  <a href="#use-it">Use it</a>&nbsp;&nbsp;
+  <a href="#local-videos">Local videos</a>&nbsp;&nbsp;
+  <a href="#what-works">What works</a>&nbsp;&nbsp;
+  <a href="#help">Help</a>
 </div>
 
-Urma is a local **Model Context Protocol (MCP) server for video inspection**.
-It gives AI agents captions and timestamped images from public video URLs and
-local files. Your agent interprets the evidence and answers your question.
+Urma gives your AI app the captions and pictures from a video, each with its time.
+Your AI app reads them and answers your question. It works with public video links
+and with videos on your computer.
 
-- Find words or phrases in existing captions and read the surrounding context.
-- Browse visual overviews or retrieve frames at specific times and intervals.
-- Narrow gaps in sampled coverage, find visual changes, and inspect cropped regions.
-- Compare frames with change hints, coordinate rulers, and optional image grouping.
+Urma is an [MCP](https://modelcontextprotocol.io) server that runs on your computer.
 
-Urma exposes five tools. See the [tool reference](https://github.com/sajidurdev/urma/blob/main/docs/TOOLS.md)
-for their parameters, results, and evidence guarantees.
+## Install
 
-## Example
+You need [Node.js](https://nodejs.org) 22.16 or later in version 22, or any version
+24 or 26.
 
-Give your connected agent a public software walkthrough URL, then ask:
-
-> Find where the presenter discusses dark mode. Is the setting enabled
-> on screen afterward? Check the captions and frames, and include timestamps.
-
-For a video with captions, the agent can open it with `inspect_video`, locate
-“dark mode” with `search_transcript`, and compare nearby images with `get_frames`.
-The answer can distinguish what the presenter said from what was visible.
-
-## Quick start
-
-You need:
-
-- Native Node.js **22.16+ (22.x), 24.x, or 26.x**, with npm/npx.
-- Windows 10 22H2 or later, macOS, or Linux with glibc; x64 or arm64.
-- A user-owned local installation directory with at least **1 GiB free**.
-- An MCP client that starts local servers over standard input/output (stdio).
-  Visual questions also require a client and model that can read tool images.
-
-### 1. Install
-
-Run this in your terminal with your AI app's name at the end:
+Run this in a terminal, with your AI app's name at the end:
 
 ```sh
 npx -y urma-mcp@latest setup codex
 ```
 
-Names include `claude-code`, `claude-desktop`, `codex`, `cursor`, `vscode`,
-`gemini-cli`, and `windsurf`. With no name, setup installs Urma and
-lists the apps it found.
+Use `claude-code`, `claude-desktop`, `codex`, `cursor`, `vscode`, `gemini-cli` or
+`windsurf`. For other apps, leave the name out: Urma is installed, and setup lists the
+apps it found.
 
-Or tell your AI agent: "Install Urma for yourself with
-`npx -y urma-mcp@latest setup` and your app's name."
+The first time, setup downloads about 200 MB and takes a minute or two. When it is
+done, restart your AI app.
 
-The first run downloads about 200 MB and takes a minute or two. Only the app you name
-is changed. For another app, run it again with that name.
+Or ask your AI agent to do it:
 
-### 2. Restart and try it
+> Install Urma for yourself with `npx -y urma-mcp@latest setup` and your app's name.
 
-Restart your AI app, then give it a public video URL and a question, such as the
-[example](#example). For a video on your computer, give its full path. If the
-app lists its tools, look for `inspect_video`, `search_transcript`, `read_transcript`,
-`get_overview`, and `get_frames`.
+Setup changes only the apps you name. To add another app, run it again with that name.
+You can also [connect an app by hand](https://github.com/sajidurdev/urma/blob/main/docs/SETUP.md#connect-an-app-by-hand).
 
-> [!NOTE]
-> Installing Urma lets your AI app open any video on this computer. Pictures and
-> captions from a video go to that app. You can [limit it to certain folders](#local-videos).
+## Use it
 
-`@latest` selects the newest published npm release. See
-[GitHub Releases](https://github.com/sajidurdev/urma/releases) and
-[npm versions](https://www.npmjs.com/package/urma-mcp?activeTab=versions) for
-published versions.
+Give your AI app a video and ask a question:
 
-### Connect an app by hand
+> In this video, find where the presenter talks about dark mode. Does the
+> screen show it turned on afterward? Give me the times. https://…
 
-Every app starts Urma the same way. Most take this entry in their MCP
-configuration. `--prefer-offline` lets Urma start when npm cannot be reached:
+For a video on your computer, give its full path instead of a link.
 
-```json
-{
-  "mcpServers": {
-    "urma": {
-      "command": "npx",
-      "args": ["-y", "--prefer-offline", "urma-mcp@latest"]
-    }
-  }
-}
-```
+Your AI app picks the right tool by itself:
 
-For Codex, add this to `~/.codex/config.toml`. The longer timeouts cover a slow
-first start and long videos:
+| Tool | What it does |
+| --- | --- |
+| `inspect_video` | Opens a video. Always comes first. |
+| `search_transcript` | Finds words in the captions. |
+| `read_transcript` | Reads the captions. |
+| `get_overview` | Shows 12 pictures from across the video. |
+| `get_frames` | Shows pictures at chosen times, or finds what changes on screen. |
 
-```toml
-[mcp_servers.urma]
-command = "npx"
-args = ["-y", "--prefer-offline", "urma-mcp@latest"]
-startup_timeout_sec = 60
-tool_timeout_sec = 600
-```
+The [tool reference](https://github.com/sajidurdev/urma/blob/main/docs/TOOLS.md)
+explains each one.
 
-ChatGPT on the web cannot start local servers, so it cannot use Urma.
+## Local videos
 
-If you connect an app before running setup, Urma's tools reply with the setup
-command until you run it.
+Once Urma is installed, your AI app can open any video on your computer that you can
+open yourself. There is nothing to set up.
 
-### If an app cannot start `npx`
+- Your videos are read where they are. They are never copied or changed.
+- Only video and audio files are opened. Photos, documents and other files are refused.
+- Captions are read from the video, or from a `.vtt` or `.srt` file with the same name
+  next to it.
 
-Some desktop apps, especially on macOS, do not see the `PATH` your terminal uses.
-Give them full paths instead. `node -p process.execPath` prints the Node path, and
-the launcher is in the [installation directory](#storage-and-optional-settings):
+Pictures and captions go to your AI app, which may send them to its AI service.
 
-```json
-{
-  "mcpServers": {
-    "urma": {
-      "command": "/absolute/path/to/node",
-      "args": ["/absolute/path/to/Urma/launcher-v1.mjs"],
-      "env": {
-        "URMA_DATA_DIR": "/absolute/path/to/Urma"
-      }
-    }
-  }
-}
-```
+You can [allow only some folders, or turn local videos off](https://github.com/sajidurdev/urma/blob/main/docs/SETUP.md#limit-local-videos).
 
-On Windows, escape backslashes in JSON, for example
-`C:\\Users\\you\\AppData\\Local\\Urma`. Use the same Node that ran setup.
+## What works
 
-Setup can also write this entry into a JSON file you name. It preserves unrelated
-entries and updates Urma's command, arguments, and `env.URMA_DATA_DIR`:
+**Computers:** Windows 10 (22H2) or later, macOS, and Linux with glibc, on x64 or
+arm64. Urma needs 1 GB of free space.
 
-```sh
-npx -y urma-mcp@latest setup --client generic --config "/absolute/path/to/mcp.json"
-```
+**AI apps:** any app that can start an MCP server on your computer. To look at
+pictures, its AI model must be able to see images. ChatGPT on the web cannot start
+local servers, so it cannot use Urma.
 
-A registration failure is reported separately from installation; a healthy
-runtime can still be connected manually.
+**Links:** public pages with one video. Urma is tested with videos from X (Twitter),
+Facebook Reels, Instagram Reels, Loom, Streamable and Mux. YouTube and many other sites
+can work too, but a site can change and stop working.
 
-## Architecture
+**Not supported:**
 
-![Urma request flow from the MCP server through source resolution, acquisition, the evidence store, and the Safe Proxy](https://raw.githubusercontent.com/sajidurdev/urma/main/assets/urma-architecture.png)
+- Live streams, playlists, and videos that are private, paid, protected or need a login.
+- Speech without captions. Urma reads captions that already exist and does not turn
+  sound into text.
+- Text recognition. Urma sends pictures, and your AI app reads what is in them.
 
-1. `inspect_video` resolves a local file or a public URL and pins the investigation to a source revision. Local access and network access have separate boundaries. Remote requests from yt-dlp and FFmpeg tools pass through the local Safe Proxy.
-2. The evidence service checks the cache before acquiring captions or decoding requested frames. SQLite stores source, investigation, and observation records. The blob store retains verified artifact bytes by content hash.
-3. The MCP server returns caption matches or visual samples with timestamps, gaps, and resource links. An investigation can read the artifacts it has been shown. The client interprets the returned evidence.
+Pictures are samples, so something very short can be missed between them.
 
-## Configuration
+## Help
 
-Set environment variables in your client's Urma `env` entry, then restart the client.
+| Problem | What to do |
+| --- | --- |
+| Your AI app does not show Urma | Restart the app. If that does not help, run setup again with its name. |
+| Urma says it needs a one-time setup | Run the setup command, then restart the app. |
+| The app cannot start `npx` | [Use full paths](https://github.com/sajidurdev/urma/blob/main/docs/SETUP.md#if-an-app-cannot-start-npx). |
+| You want the newest version | Run setup again, then restart the app. |
+| Something is broken | Run setup again. It repairs Urma when needed. |
 
-### Local videos
+Still stuck? [Check your installation](https://github.com/sajidurdev/urma/blob/main/docs/SETUP.md#check-or-repair)
+or [report a bug](https://github.com/sajidurdev/urma/issues/new?template=bug-report.md).
 
-Urma can open any video on your computer, so there is nothing to set up. It never
-changes your files, and it refuses photos, documents and other files that are not
-video or audio, even if they are renamed. Network paths are blocked.
+## More
 
-To limit Urma to certain folders, add `URMA_LOCAL_ROOTS` with their absolute paths.
-Set it to an empty value to turn local videos off. Separate multiple paths with `;` on
-Windows or `:` on macOS/Linux. Merge this macOS/Linux example into `env`, creating it
-if the entry has none:
-
-```json
-{
-  "URMA_LOCAL_ROOTS": "/home/you/Videos:/home/you/Demos"
-}
-```
-
-On Windows, a single folder could be `"URMA_LOCAL_ROOTS": "C:\\Users\\you\\Videos"`.
-Urma checks resolved symlink and junction targets as well as the supplied path.
-
-For `demo.mp4`, Urma looks beside the video for `demo.vtt`, then `demo.srt`.
-If you limit folders, these caption files must be inside them too. Embedded SubRip,
-WebVTT, and `mov_text` text subtitles are supported; bitmap subtitles are not.
-A caption file takes priority over embedded tracks unless the agent selects a track.
-
-### Storage and optional settings
-
-Default installation and cache directories are:
-
-- Windows: `%LOCALAPPDATA%\Urma`.
-- macOS: `~/Library/Application Support/Urma`.
-- Linux: `${XDG_DATA_HOME:-~/.local/share}/urma`.
-
-To choose another directory, set `URMA_DATA_DIR` or run:
-
-```sh
-npx -y urma-mcp@latest setup --data-dir "/absolute/path/to/Urma"
-```
-
-Setup adds that directory to the apps you name. If you connect one by hand, set `URMA_DATA_DIR` in its `env`. The directory must be
-user-owned and local; network and UNC installation directories are unsupported.
-
-- `URMA_ALLOW_UNC=1` or `true` permits UNC video inputs within allowed roots.
-  It does not permit a UNC installation directory.
-- `URMA_DEBUG=1` or `true` enables diagnostics on stderr. `URMA_DEBUG_FILE` also
-  appends JSONL logs to a file when debugging is enabled. Review logs before sharing.
-- `URMA_FONT` optionally selects a font file for image labels and coordinate rulers.
-- `URMA_STRUCTURED_OUTPUT=1` or `true` returns typed `structuredContent` with
-  output schemas, for programs that parse results. Leave it unset for agents:
-  some clients then show the model the data and drop the images.
-
-### Acquisition limits
-
-Override these settings with positive integers. Byte settings use bytes;
-`URMA_MAX_REMOTE_ACQUISITION_WALL_MS` uses milliseconds.
-
-| Variable | Default |
-| --- | ---: |
-| `URMA_MAX_TARGETED_MEDIA_BYTES` | 67,108,864 (64 MiB) |
-| `URMA_MAX_NAVIGATION_COPY_BYTES` | 268,435,456 (256 MiB); also bounds timeline validation |
-| `URMA_MAX_REUSABLE_EVIDENCE_MEDIA_BYTES` | 536,870,912 (512 MiB) |
-| `URMA_MAX_REMOTE_ACQUISITION_WALL_MS` | 180,000 (3 minutes) |
-| `URMA_MAX_FRAME_SCHEDULE_PAGE_TARGETS` | 12; cannot exceed 12 |
-| `URMA_MAX_FRAME_SCHEDULE_TARGETS` | 120 |
-
-Urma reads local videos where they are and does not copy them. If a video is
-changed, moved, or deleted after it is opened, Urma says so and the agent has to
-open it again, so results from two versions are never mixed. Wait for a recording
-or export to finish before opening it. Your file is never changed or removed.
-
-Inline images have a fixed 8 MiB response limit; resource reads have a fixed
-32 MiB limit. See [tool-specific limits](https://github.com/sajidurdev/urma/blob/main/docs/TOOLS.md#limits-and-errors)
-for caption, sampling, and analysis bounds.
-
-## Supported sources and limitations
-
-- **Public videos:** one finite video at an HTTP(S) URL, resolved through yt-dlp.
-  Media can be a progressive file, finite HLS playlist, or static DASH timeline.
-  URLs must use the default port and contain no embedded credentials.
-- **Provider compatibility:** fixtures cover X / Twitter, Facebook Reels,
-  Instagram Reels, Loom, Streamable, and Mux HLS. These are individual examples;
-  access and delivery formats can change. Other sources, including YouTube,
-  are best effort. yt-dlp support alone does not guarantee Urma compatibility.
-  For Loom, the first exact frame can download a complete copy, subject to the
-  [acquisition limits](#acquisition-limits).
-- **Local videos:** regular files on this computer, or only in folders you choose, with
-  matching caption files or supported embedded text subtitles.
-- **Unsupported sources:** live or upcoming streams, playlists of multiple
-  videos, private or login-required videos, paid access, and DRM-protected media.
-- **Existing captions only:** no built-in audio transcription, caption
-  translation, or semantic transcript search. Literal search covers one selected
-  caption track; a missing match does not prove a topic is absent from the video.
-- **Selected moments:** samples can miss brief events. Visual change detection
-  and grouping do not interpret meaning or establish continuous coverage.
-  Urma does not run OCR, object recognition, or model-based video analysis.
-
-Urma runs locally and stores its cache on your filesystem. Remote videos need
-network access. Your MCP client decides whether returned text and images are
-sent to a model service. Urma is intended for one trusted local user; see the
-[security policy](https://github.com/sajidurdev/urma/blob/main/.github/SECURITY.md).
-
-## Updates and troubleshooting
-
-Run setup again to update Urma, then restart your MCP client. Running servers
-keep their selected version; a failed update leaves the previous installation
-selected. Starting Urma does not download tools or check for updates.
-
-If the client does not list Urma, restart it and check its `urma` entry. Use the
-Node and launcher paths [described above](#if-an-app-cannot-start-npx) to check the
-installed version or run `doctor`. For a custom data directory, set `URMA_DATA_DIR` first,
-and use the same environment settings as your MCP client.
-
-In a macOS or Linux shell, replace the paths and run:
-
-```sh
-"/absolute/path/to/node" "/absolute/path/to/Urma/launcher-v1.mjs" --version
-"/absolute/path/to/node" "/absolute/path/to/Urma/launcher-v1.mjs" doctor
-```
-
-In PowerShell, use `&` before a quoted executable path:
-
-```powershell
-& "C:\path\to\node.exe" "C:\path\to\Urma\launcher-v1.mjs" --version
-& "C:\path\to\node.exe" "C:\path\to\Urma\launcher-v1.mjs" doctor
-```
-
-Doctor reports checks on stderr. Exit status `0` means no check failed, although
-warnings may remain; `1` means at least one failed. To recover after an update,
-replace `doctor` with `rollback` to select the retained previous installation,
-or `recover` to restore the backed-up installation selection. Integrity and
-compatibility checks still apply. Run only the command you need and restart
-the client afterward.
-
-For ordinary bugs, use the [bug-report template](https://github.com/sajidurdev/urma/issues/new?template=bug-report.md).
-Include your OS, Node.js, MCP client and installed Urma versions, reproduction
-steps, and sanitized doctor output or setup error. Report vulnerabilities
-[privately](https://github.com/sajidurdev/urma/blob/main/.github/SECURITY.md#report-a-vulnerability).
-
-## Documentation
-
-- [Tool reference](https://github.com/sajidurdev/urma/blob/main/docs/TOOLS.md): parameters, results, limits, and evidence semantics.
-- [Contributing](https://github.com/sajidurdev/urma/blob/main/.github/CONTRIBUTING.md): development, testing, and engineering constraints.
-- [Security](https://github.com/sajidurdev/urma/blob/main/.github/SECURITY.md): reporting, trust boundaries, and limitations.
-- [Changelog](https://github.com/sajidurdev/urma/blob/main/CHANGELOG.md): what changed in each version.
-- [GitHub Releases](https://github.com/sajidurdev/urma/releases): published release notes and assets.
+- [Setup and settings](https://github.com/sajidurdev/urma/blob/main/docs/SETUP.md)
+- [Tool reference](https://github.com/sajidurdev/urma/blob/main/docs/TOOLS.md)
+- [Changelog](https://github.com/sajidurdev/urma/blob/main/CHANGELOG.md)
+- [Security](https://github.com/sajidurdev/urma/blob/main/.github/SECURITY.md)
+- [Contributing](https://github.com/sajidurdev/urma/blob/main/.github/CONTRIBUTING.md)
 
 ## License
 
-Urma is licensed under [Apache License 2.0](LICENSE). Dependencies and downloaded
-native tools retain their own licenses; preserve the installed runtime's
-`licenses/` notices when redistributing them. Urma's license does not grant
-rights to retrieved videos or captions.
+[Apache License 2.0](https://github.com/sajidurdev/urma/blob/main/LICENSE). The tools
+that setup downloads have their own licenses, kept in the installed `licenses/` folder.
+Urma's license gives you no rights to the videos or captions you open with it.
