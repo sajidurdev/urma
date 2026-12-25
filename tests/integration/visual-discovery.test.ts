@@ -21,8 +21,15 @@ import { Ffmpeg } from "../../src/subprocess/ffmpeg.js";
 import { UrmaError } from "../../src/core/errors.js";
 
 const timesMs = [0, 120, 500, 920, 960, 1400, 2200, 2600];
-async function fixture(t: test.TestContext, offset = 0, rotation = 0, sar = "1/1") {
+/** An app and an empty folder, for tests that make their own video. */
+async function workspace(t: test.TestContext) {
   const directory = await mkdtemp(path.join(os.tmpdir(), "urma-visual-discovery-"));
+  const app = await openUrma(loadConfig({ URMA_STRUCTURED_OUTPUT: "1", URMA_DATA_DIR: path.join(directory, "data"), URMA_LOCAL_ROOTS: directory }));
+  t.after(async () => { app.close(); await rm(directory, { recursive: true, force: true }); });
+  return { app, directory };
+}
+async function fixture(t: test.TestContext, offset = 0, rotation = 0, sar = "1/1") {
+  const { app, directory } = await workspace(t);
   const input = path.join(directory, "input.rgb"), base = path.join(directory, "base.mp4");
   const rgb = timesMs.map((_, index) => {
     const image = Buffer.alloc(128 * 72 * 3);
@@ -42,13 +49,11 @@ async function fixture(t: test.TestContext, offset = 0, rotation = 0, sar = "1/1
   const video = path.join(directory, "fixture.mp4");
   await runChecked("ffmpeg", ["-v", "error", "-display_rotation:v:0", String(rotation), "-i", base,
     "-c", "copy", "-output_ts_offset", String(offset), "-y", video], { timeoutMs: 30_000 });
-  const config = loadConfig({ URMA_STRUCTURED_OUTPUT: "1", URMA_DATA_DIR: path.join(directory, "data"), URMA_LOCAL_ROOTS: directory });
-  const app = await openUrma(config);
   const server = buildMcpServer(app.evidence, app.store, app.blobs, app.config);
   const client = new Client({ name: "visual-discovery-test", version: "1" });
   const [a, b] = InMemoryTransport.createLinkedPair();
   await Promise.all([client.connect(a), server.connect(b)]);
-  t.after(async () => { await client.close(); await server.close(); app.close(); await rm(directory, { recursive: true, force: true }); });
+  t.after(async () => { await client.close(); await server.close(); });
   const inspection = await app.evidence.inspectVideo({ source: video });
   return { app, client, inspection, directory, video };
 }
@@ -108,7 +113,7 @@ for (const offset of [0, 7]) test(`non-keyframe transitions retain VFR timing wi
 });
 
 test("JPEG selection retains fractional VFR PTS without rounding to request milliseconds", async (t) => {
-  const { app, directory } = await fixture(t);
+  const { app, directory } = await workspace(t);
   const video = path.join(directory, "fractional.mp4");
   await runChecked("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "testsrc=s=128x72:r=30:d=0.134",
     "-frames:v", "4", "-vf", "settb=1/90000,setpts='if(eq(N,0),0,if(eq(N,1),3003,if(eq(N,2),10010,45045)))'",
@@ -137,7 +142,7 @@ test("legacy cached JPEGs remain usable without inventing selected-frame timing"
 });
 
 test("whole-range discovery localizes every persistent change in a minute-long recording", async (t) => {
-  const { app, directory } = await fixture(t);
+  const { app, directory } = await workspace(t);
   const video = path.join(directory, "walkthrough.mp4");
   // Dialog, sidebar, full theme switch and a toast covering about 2.6% of the frame.
   const events = "drawbox=x=96:y=50:w=128:h=80:c=0xE0E0E0:t=fill:enable='between(t,12,23.99)'," +
@@ -167,7 +172,7 @@ test("whole-range discovery localizes every persistent change in a minute-long r
 });
 
 test("changes late in a long recording keep their exact frame times", async (t) => {
-  const { app, directory } = await fixture(t);
+  const { app, directory } = await workspace(t);
   const video = path.join(directory, "late.mp4");
   // Past 100 s, FFmpeg 6.1 logs still-period times to the millisecond only.
   await runChecked("ffmpeg", ["-v", "error", "-f", "lavfi", "-i",
@@ -188,7 +193,7 @@ test("changes late in a long recording keep their exact frame times", async (t) 
 });
 
 test("excluded regions mask a moving overlay from analysis without altering returned frames", async (t) => {
-  const { app, directory } = await fixture(t);
+  const { app, directory } = await workspace(t);
   const video = path.join(directory, "webcam.mp4");
   // A 'webcam' whose whole area keeps changing (bottom-right, ~3.5% of the frame) over a static UI with a dialog and a toast.
   await runChecked("ffmpeg", ["-v", "error", "-f", "lavfi", "-i",
@@ -221,7 +226,7 @@ test("excluded regions mask a moving overlay from analysis without altering retu
 });
 
 test("every frame is compared, so a brief change that reverts is found; sampled surveys report the gap instead", async (t) => {
-  const { app, directory } = await fixture(t);
+  const { app, directory } = await workspace(t);
   const video = path.join(directory, "minute.mp4");
   await runChecked("ffmpeg", ["-v", "error", "-f", "lavfi", "-i",
     "color=c=gray:s=128x72:r=30:d=60,drawbox=color=blue:t=fill:enable='between(t,59.7,59.8)'",
@@ -240,7 +245,7 @@ test("every frame is compared, so a brief change that reverts is found; sampled 
 });
 
 test("a change between survey samples is refined to adjacent frames or keeps its observed interval", async (t) => {
-  const { app, directory } = await fixture(t);
+  const { app, directory } = await workspace(t);
   const video = path.join(directory, "unscanned-transition.mp4");
   await runChecked("ffmpeg", ["-v", "error", "-f", "lavfi", "-i",
     "color=c=gray:s=128x72:r=30:d=10,drawbox=color=blue:t=fill:enable='gte(t,5)'",
@@ -260,7 +265,7 @@ test("a change between survey samples is refined to adjacent frames or keeps its
 });
 
 test("an animation whose frames repeat (30 fps at 60 fps) is one busy span, not a flood of changes", async (t) => {
-  const { app, directory } = await fixture(t);
+  const { app, directory } = await workspace(t);
   const video = path.join(directory, "repeated.mp4");
   // A box moves for 3 s at 30 fps, then UI changes hold; fps=60 repeats every frame once, as uploads do.
   // overlay re-evaluates its position every frame; drawbox positions are fixed at startup.
@@ -282,7 +287,7 @@ test("an animation whose frames repeat (30 fps at 60 fps) is one busy span, not 
 });
 
 test("sampled fallbacks reuse the every-frame pass's samples instead of decoding the range again", async (t) => {
-  const { app, directory } = await fixture(t);
+  const { app, directory } = await workspace(t);
   const moving = path.join(directory, "moving.mp4"), toggling = path.join(directory, "toggling.mp4");
   await runChecked("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "testsrc2=s=320x180:r=30:d=10",
     "-c:v", "libx264", "-g", "60", "-pix_fmt", "yuv420p", "-y", moving], { timeoutMs: 30_000 });
@@ -309,7 +314,7 @@ test("sampled fallbacks reuse the every-frame pass's samples instead of decoding
 });
 
 test("an every-frame pass that exceeds its time cap falls back to a keyframe survey instead of failing", async (t) => {
-  const { app, directory } = await fixture(t);
+  const { app, directory } = await workspace(t);
   const video = path.join(directory, "slow.mp4");
   await runChecked("ffmpeg", ["-v", "error", "-f", "lavfi", "-i",
     "color=c=gray:s=128x72:r=30:d=10,drawbox=color=blue:t=fill:enable='gte(t,5)'",
@@ -329,7 +334,7 @@ test("an every-frame pass that exceeds its time cap falls back to a keyframe sur
 });
 
 test("a range too long to decode is sampled evenly, and only confirmed changes get a time", async (t) => {
-  const { app, directory } = await fixture(t);
+  const { app, directory } = await workspace(t);
   const video = path.join(directory, "long.mp4");
   // The whole picture flips eight times in the first four seconds; later only a box changes, every four.
   await runChecked("ffmpeg", ["-v", "error", "-f", "lavfi", "-i",
@@ -364,7 +369,7 @@ test("a pass that cannot finish in time is not started", async (t) => {
 });
 
 test("clips joined with different colour settings are scanned as one video", async (t) => {
-  const { app, directory } = await fixture(t);
+  const { app, directory } = await workspace(t);
   const clip = async (name: string, color: string, matrix: string) => {
     await runChecked("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", `color=c=${color}:s=128x72:r=30:d=2`,
       "-vf", `setparams=colorspace=${matrix}:range=tv`, "-c:v", "libx264", "-g", "15", "-pix_fmt", "yuv420p", "-y", path.join(directory, name)], { timeoutMs: 30_000 });
@@ -382,7 +387,7 @@ test("clips joined with different colour settings are scanned as one video", asy
 });
 
 test("near the analysis deadline, refinement stops and changes keep their observed intervals", async (t) => {
-  const { app, directory } = await fixture(t);
+  const { app, directory } = await workspace(t);
   const video = path.join(directory, "deadline.mp4");
   await runChecked("ffmpeg", ["-v", "error", "-f", "lavfi", "-i",
     "color=c=gray:s=128x72:r=30:d=10,drawbox=color=blue:t=fill:enable='gte(t,5)'",
@@ -402,7 +407,7 @@ test("near the analysis deadline, refinement stops and changes keep their observ
 });
 
 test("a dense VFR burst before a long hold is compared frame by frame", async (t) => {
-  const { app, directory } = await fixture(t);
+  const { app, directory } = await workspace(t);
   const video = path.join(directory, "dense-then-hold.mp4");
   await runChecked("ffmpeg", ["-v", "error", "-f", "lavfi", "-i",
     "color=c=gray:s=128x72:r=30:d=2.034,drawbox=color=blue:t=fill:enable='between(t,1.8,1.9)'",
@@ -447,7 +452,7 @@ for (const offset of [0, 7]) test(`JPEG selection reports decoded VFR identity i
 });
 
 test("unusual aspect ratio delta boxes map through a crop to displayed source coordinates", async (t) => {
-  const { app, directory } = await fixture(t);
+  const { app, directory } = await workspace(t);
   const video = path.join(directory, "ultrawide.mp4");
   await runChecked("ffmpeg", ["-v", "error", "-f", "lavfi", "-i",
     "color=c=black:s=3440x1440:r=1:d=2,drawbox=x=2580:y=360:w=860:h=360:color=white:t=fill:enable='gte(t,1)'",

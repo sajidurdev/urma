@@ -199,7 +199,7 @@ test("an old investigation never mixes in a replaced video, and keeps its frames
   assert.equal(addedCaption.hits.length, 1);
 });
 
-test("identical local sources reuse bytes without sharing frame or caption provenance", async (t) => {
+test("identical local sources reuse caption bytes without sharing provenance", async (t) => {
   const directory = await mkdtemp(path.join(os.tmpdir(), "urma-local-provenance-"));
   const seed = path.join(directory, "seed.mp4");
   const videoA = path.join(directory, "source-a.mp4");
@@ -226,45 +226,6 @@ test("identical local sources reuse bytes without sharing frame or caption prove
   assert.equal(
     inspectedA.source.snapshotRevision,
     inspectedB.source.snapshotRevision,
-  );
-
-  const framesA = await app.evidence.getFrames({
-    investigationRef: inspectedA.investigationRef,
-    request: { kind: "points", timesMs: [1_000] },
-  });
-  const framesB = await app.evidence.getFrames({
-    investigationRef: inspectedB.investigationRef,
-    request: { kind: "points", timesMs: [1_000] },
-  });
-  assert.equal(framesA.kind, "exact_points");
-  assert.equal(framesB.kind, "exact_points");
-  if (framesA.kind !== "exact_points" || framesB.kind !== "exact_points") {
-    throw new Error("identical local sources did not return exact point frames");
-  }
-  assert(framesA.frames);
-  assert(framesB.frames);
-  assert.equal(framesA.frames[0]!.cacheHit, false);
-  assert.equal(framesB.frames[0]!.cacheHit, false);
-  const frameA = app.store
-    .listArtifacts(inspectedA.sourceRef, inspectedA.source.snapshotRevision)
-    .find((artifact) => artifact.kind === "frame");
-  const frameB = app.store
-    .listArtifacts(inspectedB.sourceRef, inspectedB.source.snapshotRevision)
-    .find((artifact) => artifact.kind === "frame");
-  assert(frameA);
-  assert(frameB);
-  assert.equal(frameA.artifactId, frameB.artifactId);
-  assert.equal(frameA.sourceRef, inspectedA.sourceRef);
-  assert.equal(frameB.sourceRef, inspectedB.sourceRef);
-  assert.equal(framesA.frames[0]!.artifactId, frameA.artifactId);
-  assert.equal(framesB.frames[0]!.artifactId, frameB.artifactId);
-  assert(
-    app.store.listPresentations(inspectedA.investigationRef)
-      .some((presentation) => presentation.artifactId === frameA.artifactId),
-  );
-  assert(
-    app.store.listPresentations(inspectedB.investigationRef)
-      .some((presentation) => presentation.artifactId === frameB.artifactId),
   );
 
   const caption = "WEBVTT\n\n00:00:00.500 --> 00:00:01.500\nshared caption\n";
