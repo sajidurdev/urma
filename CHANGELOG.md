@@ -73,6 +73,8 @@ replies for your agent.
 - Signed addresses are hidden in more error messages.
 - A frame with a missing piece of video now fails instead of leaving a gap.
 - A time range outside the video now gets a clear reason.
+- When a video is private, for paying members or needs a login, the error says which, and
+  what to do next. Paid videos that were missed before are now recognized.
 
 ### Known limits
 

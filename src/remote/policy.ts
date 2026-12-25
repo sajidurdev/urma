@@ -70,6 +70,26 @@ export type RemotePolicyObservation = Readonly<{
   metadata: Readonly<Record<string, unknown>>;
 }>;
 
+export const SIGN_IN_ADVICE = "Urma cannot sign in to sites, so ask the user to download the video and give you the file";
+
+/** Why a site does not show this video to everyone, or null when it does. */
+function restriction(metadata: Readonly<Record<string, unknown>>): string | null {
+  const availability = typeof metadata.availability === "string" ? metadata.availability.toLowerCase() : "";
+  if (metadata.has_drm === true || metadata.drm === true || metadata.is_drm === true) {
+    return "This video is protected by DRM, so Urma cannot open it";
+  }
+  if (metadata.is_private === true || availability === "private") {
+    return `This video is private. ${SIGN_IN_ADVICE}`;
+  }
+  if (metadata.requires_subscription === true || ["premium_only", "subscriber_only"].includes(availability)) {
+    return `This video is only for paying members. ${SIGN_IN_ADVICE}`;
+  }
+  if (metadata.requires_login === true || availability === "needs_auth") {
+    return `This video is only shown after signing in. ${SIGN_IN_ADVICE}`;
+  }
+  return null;
+}
+
 export function assertRemotePolicy(
   observation: RemotePolicyObservation,
 ): void {
@@ -125,23 +145,9 @@ export function assertRemotePolicy(
     );
   }
   const metadata = observation.metadata;
-  const availability = typeof metadata.availability === "string"
-    ? metadata.availability.toLowerCase()
-    : "";
-  if (
-    metadata.is_private === true ||
-    metadata.requires_login === true ||
-    metadata.requires_subscription === true ||
-    metadata.has_drm === true ||
-    metadata.drm === true ||
-    metadata.is_drm === true ||
-    ["private", "login_required", "premium", "subscriber_only", "unavailable", "needs_auth"].includes(availability)
-  ) {
-    throw new UrmaError(
-      "UNSUPPORTED_SOURCE",
-      "Remote source requires authentication, is private/paywalled, or is DRM-protected",
-      { detail: { policyVersion: REMOTE_POLICY_VERSION } },
-    );
+  const restricted = restriction(metadata);
+  if (restricted !== null) {
+    throw new UrmaError("UNSUPPORTED_SOURCE", restricted, { detail: { policyVersion: REMOTE_POLICY_VERSION } });
   }
   if (
     metadata.is_live === true ||
