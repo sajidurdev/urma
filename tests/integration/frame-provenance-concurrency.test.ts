@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { copyFile, mkdtemp, rm } from "node:fs/promises";
+import { copyFile, mkdtemp, rm, utimes } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -16,6 +16,10 @@ test("real identical local frames share one extraction and admit both sources", 
   const videoB = path.join(directory, "source-b.mp4");
   await copyFile(fixture, videoA);
   await copyFile(fixture, videoB);
+  // Copies are the same version only with the same modified time, which Linux does not copy
+  const modified = new Date("2026-01-01T00:00:00Z");
+  await utimes(videoA, modified, modified);
+  await utimes(videoB, modified, modified);
   const app = await openUrma(
     loadConfig({
       URMA_DATA_DIR: path.join(directory, "data"),
