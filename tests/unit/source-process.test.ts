@@ -32,6 +32,7 @@ import {
   type RunOptions,
 } from "../../src/subprocess/runner.js";
 import { hermeticYtDlpArgs, YtDlp } from "../../src/subprocess/ytdlp.js";
+import { classifyFailure } from "../../compat/failures.js";
 
 async function fixture(t: test.TestContext) {
   const directory = await mkdtemp(path.join(os.tmpdir(), "urma-source-"));
@@ -662,6 +663,44 @@ test("yt-dlp does not retry unrelated generic 403 or login failures", async () =
 
     assert.equal(calls, 1, failure);
   }
+});
+
+test("a site that asks to sign in keeps its own reason, without yt-dlp's cookie advice", async () => {
+  const failWith = async (stderr: string) => {
+    let calls = 0;
+    const ytdlp = new YtDlp(
+      loadConfig({ URMA_YTDLP: "yt-dlp" }),
+      async () => {
+        calls += 1;
+        // The real runner, so the text is shortened and redacted as usual
+        return await runChecked(process.execPath, ["-e", "console.error(process.argv[1]); process.exit(1)", stderr]);
+      },
+      testRemoteContext,
+    );
+    const error = await ytdlp.metadata("https://example.test/video").then(() => null, (reason: unknown) => reason);
+    assert(error instanceof UrmaError);
+    assert.equal(calls, 1);
+    assert.equal(error.code, "SOURCE_UNAVAILABLE");
+    return error;
+  };
+
+  const cookies = "Use --cookies-from-browser or --cookies for the authentication. See  https://github.com/yt-dlp/yt-dlp/wiki/FAQ";
+  for (const [stderr, reason] of [
+    [`ERROR: [Reddit] 1uwzmbi: Account authentication is required. ${cookies}`, "Reddit: Account authentication is required"],
+    [`ERROR: [Reddit] 1uwzmbi: Private subreddit; an account that has been approved is required. ${cookies}`, "Reddit: Private subreddit; an account that has been approved is required"],
+    [`ERROR: [youtube] abc: Sign in to confirm your age. This video may be inappropriate for some users. ${cookies}`, "youtube: Sign in to confirm your age. This video may be inappropriate for some users"],
+    ["ERROR: [site] This video is only available for registered users. Use --username and --password, --netrc-cmd, or --netrc (site) to provide account credentials", "site: This video is only available for registered users"],
+  ] as const) {
+    const error = await failWith(stderr);
+    assert.equal(error.message, `${reason}. Urma cannot sign in to sites, so ask the user to download the video and give you the file`);
+    assert.equal(error.retryable, false);
+    assert.equal(classifyFailure("resolve", { code: error.code, retryable: error.retryable, detail: error.message }), "FIXTURE_LOGIN_REQUIRED");
+  }
+
+  // The same advice in a warning does not explain a different error
+  const other = await failWith(`WARNING: [site] Some formats are missing. ${cookies}\nERROR: [site] 1: HTTP Error 500`);
+  assert.equal(other.retryable, true);
+  assert.match(other.message, /HTTP Error 500/u);
 });
 
 test("yt-dlp does not impersonate normal generic requests or provider-specific failures", async () => {
