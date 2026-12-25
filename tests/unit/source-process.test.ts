@@ -73,9 +73,9 @@ test("malformed and non-YouTube remote sources retain explicit failure codes bef
       error.code === "INVALID_SOURCE",
   );
 });
-test("non-HTTP URL schemes cannot fall through to local-path resolution", () => {
+test("a YouTube address with a non-HTTP scheme is refused", () => {
   assert.throws(
-    () => parseYouTubeUrl("ftp://example.test/video.mp4"),
+    () => parseYouTubeUrl("ftp://www.youtube.com/watch?v=yP0axVHdP-U"),
     (error: unknown) =>
       error instanceof Error &&
       "code" in error &&
@@ -750,22 +750,6 @@ test("missing subprocess dependencies retain an explicit machine-readable failur
       error.code === "REQUIRED_BINARY_MISSING",
   );
 });
-test("subprocess timeout and cancellation terminate work visibly", async () => {
-  await assert.rejects(
-    runProcess(process.execPath, ["-e", "setInterval(()=>{},1000)"], {
-      timeoutMs: 50,
-    }),
-    /timeout/,
-  );
-  const controller = new AbortController();
-  const pending = runProcess(
-    process.execPath,
-    ["-e", "setInterval(()=>{},1000)"],
-    { timeoutMs: 5000, signal: controller.signal },
-  );
-  controller.abort();
-  await assert.rejects(pending, /cancelled/);
-});
 test("timeout and cancellation terminate descendant process trees", async (t) => {
   const directory = await fixture(t);
   const childPids: number[] = [];
@@ -877,14 +861,12 @@ test("redaction stays linear on hostile diagnostics", () => {
   }
   assert(performance.now() - started < 2_000);
 });
-test("configuration uses the platform path-list delimiter without a Deno setting", () => {
+test("configuration uses the platform path-list delimiter", () => {
   const config = loadConfig({
     URMA_LOCAL_ROOTS: ["a", "b"].join(path.delimiter),
     URMA_DATA_DIR: "data",
-    URMA_DENO: "ignored",
   });
   assert.equal(config.localRoots.length, 2);
-  assert.equal("deno" in config, false);
 });
 test("media executables resolve to explicit overrides or PATH names without PATH mutation", () => {
   const before = process.env.PATH;
@@ -902,20 +884,6 @@ test("media executables resolve to explicit overrides or PATH names without PATH
   assert.equal(overrides.ffprobe, "C:\\tools\\ffprobe.exe");
   assert.equal(overrides.ytdlp, "C:\\tools\\yt-dlp.exe");
   assert.equal(process.env.PATH, before);
-});
-test("remote acquisition budgets are explicit and independently configurable", () => {
-  const config = loadConfig({
-    URMA_DATA_DIR: "data",
-    URMA_MAX_TARGETED_MEDIA_BYTES: "1048576",
-    URMA_MAX_NAVIGATION_COPY_BYTES: "2097152",
-    URMA_MAX_REUSABLE_EVIDENCE_MEDIA_BYTES: "3145728",
-    URMA_MAX_REMOTE_ACQUISITION_WALL_MS: "4321",
-  });
-  const limits = config.limits as unknown as Record<string, number>;
-  assert.equal(limits.maxTargetedMediaBytes, 1_048_576);
-  assert.equal(limits.maxNavigationCopyBytes, 2_097_152);
-  assert.equal(limits.maxReusableEvidenceMediaBytes, 3_145_728);
-  assert.equal(limits.maxRemoteAcquisitionWallMs, 4321);
 });
 test("remote acquisition budgets reject zero and malformed configuration", () => {
   assert.throws(

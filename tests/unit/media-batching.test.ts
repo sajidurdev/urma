@@ -127,6 +127,14 @@ function emission(startMs: number, endMs: number, filepath: string): string {
   }\t${JSON.stringify(filepath)}`;
 }
 
+/** The same short video for every test, encoded once. */
+let sample: Promise<Buffer> | undefined;
+async function encodeSample(file: string): Promise<Buffer> {
+  await runChecked("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "testsrc=size=320x180:rate=2:duration=5",
+    "-c:v", "libx264", "-pix_fmt", "yuv420p", "-y", file], { timeoutMs: 30_000 });
+  return await readFile(file);
+}
+
 async function fixture(t: test.TestContext) {
   const directory = await mkdtemp(path.join(os.tmpdir(), "urma-media-batch-"));
   const debugFile = path.join(directory, "debug.jsonl");
@@ -167,24 +175,7 @@ async function fixture(t: test.TestContext) {
     updatedAt: now,
   });
   const video = path.join(directory, "valid.mp4");
-  await runChecked(
-    "ffmpeg",
-    [
-      "-v",
-      "error",
-      "-f",
-      "lavfi",
-      "-i",
-      "testsrc=size=320x180:rate=2:duration=5",
-      "-c:v",
-      "libx264",
-      "-pix_fmt",
-      "yuv420p",
-      "-y",
-      video,
-    ],
-    { timeoutMs: 30_000 },
-  );
+  await writeFile(video, await (sample ??= encodeSample(video)));
   t.after(async () => {
     store.close();
     await rm(directory, { recursive: true, force: true });

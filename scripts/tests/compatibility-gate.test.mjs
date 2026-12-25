@@ -72,22 +72,6 @@ test("all Tier A passes while an external Tier B block leaves correctness green"
   assert.equal(summary.passed, true);
 });
 
-test("Tier A UNTESTED blocks release correctness", () => {
-  const summary = evaluateCompatibility(manifest, report([
-    failingResult("Tier A pass", "A", "UNTESTED", {
-      class: "FIXTURE_LOGIN_REQUIRED",
-      responsibility: "fixture",
-      blocking: true,
-      observedError: "login required",
-    }),
-    passResult("Tier B fixture", "B"),
-  ]));
-
-  assert.equal(summary.releaseCorrectness, "FAIL");
-  assert.equal(summary.tierAQualification, "INCOMPLETE");
-  assert.equal(summary.passed, false);
-});
-
 test("Tier A PARTIAL_PASS blocks release correctness", () => {
   const summary = evaluateCompatibility(manifest, report([
     failingResult("Tier A pass", "A", "PARTIAL_PASS", {

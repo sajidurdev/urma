@@ -72,7 +72,6 @@ test("doctor gives concise platform guidance for missing prerequisites", async (
   assert.match(formatted, /Install FFmpeg:/u);
   assert.match(formatted, /Install yt-dlp:/u);
   assert.match(formatted, /Official docs:/u);
-  assert.doesNotMatch(formatted, /Deno|EJS/u);
   assert.match(formatted, /Not ready\.$/u);
 });
 
