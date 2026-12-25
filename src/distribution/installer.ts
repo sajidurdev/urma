@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { copyFile, lstat, mkdir, readdir, rename, rm, stat, statfs, writeFile } from "node:fs/promises";
+import { copyFile, lstat, mkdir, readdir, rm, stat, statfs, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { UrmaError } from "../core/errors.js";
 import { loadConfig } from "../config.js";
@@ -37,6 +37,7 @@ import {
 } from "./paths.js";
 import { detectTargetPlatform, nodeVersionIsSupported, type TargetPlatform } from "./platform.js";
 import { persistedRuntimeMcpSmoke, qualifyNativeTools, type QualificationContext, type QualificationResult } from "./qualification.js";
+import { rename } from "./rename.js";
 import { writeReceipt, type InstallationReceipt } from "./receipt.js";
 import { copyNpmRuntime, hashNodeExecutable, type CopiedRuntime } from "./runtime.js";
 import { notRequestedHostRegistration, registerGenericMcpHost, type HostRegistrationResult } from "./host-registration.js";
@@ -278,12 +279,7 @@ async function copyLauncher(packageRoot: string, paths: DistributionPaths): Prom
   const next = path.join(paths.root, "launcher-v1.mjs.next");
   await rm(next, { force: true });
   await copyFile(source, next);
-  await renameLauncher(next, paths.launcher);
-}
-
-async function renameLauncher(next: string, destination: string): Promise<void> {
-  const { rename } = await import("node:fs/promises");
-  await rename(next, destination);
+  await rename(next, paths.launcher);
 }
 
 async function finalLocationLaunchCheck(

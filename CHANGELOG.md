@@ -32,6 +32,8 @@ replies for your agent.
 - Running setup again skips the download when Urma is healthy, and repairs it when it
   is not. Old versions and unfinished downloads are cleaned up.
 - Several apps can start Urma at the same time.
+- On Windows, setup waits and tries again when another program, such as a virus
+  scanner, briefly blocks a file.
 
 ### Finding what changes
 

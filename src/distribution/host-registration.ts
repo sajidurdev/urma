@@ -1,6 +1,7 @@
-import { lstat, mkdir, open, readFile, rename, rm } from "node:fs/promises";
+import { lstat, mkdir, open, readFile, rm } from "node:fs/promises";
 import path from "node:path";
 import { UrmaError } from "../core/errors.js";
+import { rename } from "./rename.js";
 
 export type HostRegistrationResult = Readonly<{
   requested: boolean;
