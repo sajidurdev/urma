@@ -5,6 +5,7 @@ import path from "node:path";
 import { assertRemoteTargetAllowed } from "../remote/egress.js";
 import { videoCodecForFormat } from "../remote/formats.js";
 import { ensureRemoteProxy, type RemoteOperationContext } from "../remote/operation-context.js";
+import { SIGN_IN_ADVICE } from "../remote/policy.js";
 import type { RemoteAcquisitionLease } from "../remote/lease.js";
 import { candidateKeyForFormat } from "../sources/candidates.js";
 import type { FormatSummary, ResolvedSource } from "../sources/types.js";
@@ -99,6 +100,13 @@ function isGenericCloudflareChallenge(error: unknown): boolean {
     GENERIC_CLOUDFLARE_CHALLENGE_SIGNATURES.every((signature) =>
       signature.test(error.message)
     );
+}
+
+/** The site's reason, such as "Reddit: Account authentication is required", when yt-dlp advises to sign in. */
+function signInReason(error: unknown): string | null {
+  if (!(error instanceof UrmaError) || error.code !== "SOURCE_UNAVAILABLE") return null;
+  const match = /\bERROR: \[([^\]]+)\] (?:\S+: )?(.+?)[.\s]*\bUse --(?:cookies|username)\b/u.exec(error.message);
+  return match === null ? null : `${match[1]}: ${match[2]}`;
 }
 
 /** Security flags for the pinned yt-dlp; setup checks their availability. */
@@ -198,6 +206,10 @@ export class YtDlp {
     try {
       result = await runMetadata();
     } catch (error) {
+      const reason = signInReason(error);
+      if (reason !== null) {
+        throw new UrmaError("SOURCE_UNAVAILABLE", `${reason}. ${SIGN_IN_ADVICE}`, { cause: error });
+      }
       if (!isGenericCloudflareChallenge(error)) throw error;
       result = await runMetadata([
         "--extractor-args",

@@ -95,9 +95,10 @@ jobs:
           NODE
 
   checks_and_pack:
-    name: Build, test, and pack
+    name: Build and pack
     needs: validate
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     permissions:
       contents: read
     outputs:
@@ -117,35 +118,14 @@ jobs:
           node-version-file: .node-version
           package-manager-cache: false
 
-      - name: Restore media test tools
-        uses: actions/cache@v6
-        with:
-          path: ~/.cache/urma-ci-tools
-          key: media-tools-ubuntu-24.04-${{ hashFiles('scripts/prepare-ci-tools.mjs', 'src/distribution/manifest.ts') }}
-
-      - name: Prepare media test tools
-        timeout-minutes: 5
-        run: node --experimental-strip-types scripts/prepare-ci-tools.mjs ~/.cache/urma-ci-tools
-
       - name: Install locked dependencies
         shell: bash
         run: |
           corepack enable
           pnpm install --frozen-lockfile
 
-      - name: Build
+      - name: Build and typecheck
         run: pnpm build
-
-      - name: Typecheck
-        run: pnpm exec tsc -p tsconfig.json --noEmit
-
-      - name: Unit tests
-        shell: bash
-        run: pnpm exec node --test dist/tests/unit/*.test.js
-
-      - name: Integration tests
-        shell: bash
-        run: pnpm exec node --test dist/tests/integration/*.test.js
 
       - name: Validate package and MCP metadata
         run: node scripts/validate-metadata.mjs
@@ -229,13 +209,128 @@ jobs:
           statSync(path.join(packageRoot, "launcher-v1.mjs"));
           NODE
 
-      - name: Install and prepare the exact packed runtime for compatibility
+      - name: Generate SHA-256 for the exact tarball
+        id: digest
         shell: bash
         env:
           TARBALL: ${{ steps.pack.outputs.tarball }}
+        run: |
+          node --input-type=module <<'NODE'
+          import { createHash } from "node:crypto";
+          import { appendFileSync, createReadStream, writeFileSync } from "node:fs";
+          import path from "node:path";
+
+          const hash = createHash("sha256");
+          for await (const chunk of createReadStream(process.env.TARBALL)) hash.update(chunk);
+          const sha256 = hash.digest("hex");
+          const digestFile = `${process.env.TARBALL}.sha256`;
+          writeFileSync(digestFile, `${sha256}  ${path.basename(process.env.TARBALL)}\n`, "utf8");
+          appendFileSync(process.env.GITHUB_OUTPUT, `sha256=${sha256}\n`);
+          NODE
+
+      - name: Collect the release package
+        shell: bash
+        env:
+          TARBALL: ${{ steps.pack.outputs.tarball }}
+          PACKAGE_FILES: ${{ runner.temp }}/urma-package-files-${{ github.run_id }}.txt
+        run: |
+          set -euo pipefail
+          mkdir -p release-artifact
+          cp "$TARBALL" release-artifact/
+          cp "$TARBALL.sha256" release-artifact/
+          cp "$PACKAGE_FILES" release-artifact/package-files.txt
+
+      - name: Upload exact release artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: urma-release-package-${{ github.run_id }}
+          path: release-artifact
+          if-no-files-found: error
+          retention-days: 14
+
+  tests:
+    name: Test
+    needs: validate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v6
+
+      - name: Set up Node 24
+        uses: actions/setup-node@v6
+        with:
+          node-version-file: .node-version
+          package-manager-cache: false
+
+      - name: Restore media test tools
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/urma-ci-tools
+          key: media-tools-ubuntu-24.04-${{ hashFiles('scripts/prepare-ci-tools.mjs', 'src/distribution/manifest.ts') }}
+
+      - name: Prepare media test tools
+        timeout-minutes: 5
+        run: node --experimental-strip-types scripts/prepare-ci-tools.mjs ~/.cache/urma-ci-tools
+
+      - name: Install locked dependencies
+        shell: bash
+        run: |
+          corepack enable
+          pnpm install --frozen-lockfile
+
+      - name: Build and typecheck
+        run: pnpm build
+
+      - name: Unit and integration tests
+        shell: bash
+        run: pnpm exec node --test dist/tests/unit/*.test.js dist/tests/integration/*.test.js
+
+  compatibility:
+    name: Check video sites with the packed release
+    needs: checks_and_pack
+    if: ${{ needs.checks_and_pack.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v6
+
+      - name: Set up Node 24
+        uses: actions/setup-node@v6
+        with:
+          node-version-file: .node-version
+          package-manager-cache: false
+
+      - name: Install locked dependencies
+        shell: bash
+        run: |
+          corepack enable
+          pnpm install --frozen-lockfile
+
+      - name: Build and typecheck
+        run: pnpm build
+
+      - name: Download the exact qualified tarball
+        uses: actions/download-artifact@v7
+        with:
+          name: urma-release-package-${{ github.run_id }}
+          path: release-artifact
+
+      - name: Install and prepare the exact packed runtime for compatibility
+        shell: bash
+        env:
           COMPAT_PREFIX: ${{ runner.temp }}/urma-compat-package-${{ github.run_id }}
           COMPAT_DATA_ROOT: ${{ runner.temp }}/urma-compat-data-${{ github.run_id }}
         run: |
+          (cd release-artifact && sha256sum --check --strict *.tgz.sha256)
+          TARBALL="$(ls "$PWD"/release-artifact/*.tgz)"
+          export TARBALL
           node --input-type=module <<'NODE'
           import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
           import { execFileSync } from "node:child_process";
@@ -294,44 +389,13 @@ jobs:
           URMA_COMPAT_REGRESSION_STATUS: "provider checks using the packed release"
         run: pnpm exec node dist/compat/run.js
 
-      - name: Generate SHA-256 for the exact tarball
-        id: digest
-        shell: bash
-        env:
-          TARBALL: ${{ steps.pack.outputs.tarball }}
-        run: |
-          node --input-type=module <<'NODE'
-          import { createHash } from "node:crypto";
-          import { appendFileSync, createReadStream, writeFileSync } from "node:fs";
-          import path from "node:path";
-
-          const hash = createHash("sha256");
-          for await (const chunk of createReadStream(process.env.TARBALL)) hash.update(chunk);
-          const sha256 = hash.digest("hex");
-          const digestFile = `${process.env.TARBALL}.sha256`;
-          writeFileSync(digestFile, `${sha256}  ${path.basename(process.env.TARBALL)}\n`, "utf8");
-          appendFileSync(process.env.GITHUB_OUTPUT, `sha256=${sha256}\n`);
-          NODE
-
-      - name: Collect release evidence
-        shell: bash
-        env:
-          TARBALL: ${{ steps.pack.outputs.tarball }}
-          PACKAGE_FILES: ${{ runner.temp }}/urma-package-files-${{ github.run_id }}.txt
-        run: |
-          set -euo pipefail
-          mkdir -p release-artifact/compatibility
-          cp "$TARBALL" release-artifact/
-          cp "$TARBALL.sha256" release-artifact/
-          cp "$PACKAGE_FILES" release-artifact/package-files.txt
-          cp compat/results/latest.json release-artifact/compatibility/latest.json
-          cp compat/results/latest.md release-artifact/compatibility/latest.md
-
-      - name: Upload exact release artifact and evidence
+      - name: Upload compatibility evidence
         uses: actions/upload-artifact@v7
         with:
-          name: urma-release-package-${{ github.run_id }}
-          path: release-artifact
+          name: urma-compatibility-${{ github.run_id }}
+          path: |
+            compat/results/latest.json
+            compat/results/latest.md
           if-no-files-found: error
           retention-days: 14
 
@@ -339,8 +403,8 @@ jobs:
     name: Evaluate release correctness and compatibility
     needs:
       - validate
-      - checks_and_pack
-    if: ${{ needs.checks_and_pack.result == 'success' }}
+      - compatibility
+    if: ${{ needs.compatibility.result == 'success' }}
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -360,14 +424,14 @@ jobs:
       - name: Download compatibility evidence
         uses: actions/download-artifact@v7
         with:
-          name: urma-release-package-${{ github.run_id }}
-          path: release-artifact
+          name: urma-compatibility-${{ github.run_id }}
+          path: compatibility-evidence
 
       - name: Evaluate release correctness and compatibility gate
         shell: bash
         env:
           RELEASE_TYPE: ${{ needs.validate.outputs.release_type }}
-        run: node scripts/check-compatibility-gate.mjs release-artifact/compatibility/latest.json compat/fixtures/providers.json
+        run: node scripts/check-compatibility-gate.mjs compatibility-evidence/latest.json compat/fixtures/providers.json
 
   qualify:
     name: ${{ matrix.target.name }} / ${{ matrix.node.label }}
@@ -378,7 +442,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        node: &qualification_nodes
+        node:
           - version: "22.16.0"
             id: node-22.16.0
             label: Node.js 22.16.0 minimum
@@ -401,6 +465,9 @@ jobs:
           - name: macOS ARM64
             id: macos-arm64
             runner: macos-15
+          - name: macOS Intel
+            id: macos-x64
+            runner: macos-15-intel
           - name: Linux x64 glibc
             id: linux-x64-glibc
             runner: ubuntu-24.04
@@ -410,7 +477,7 @@ jobs:
     permissions:
       contents: read
       actions: read
-    steps: &qualification_steps
+    steps:
       - name: Check out the native qualification harness
         uses: actions/checkout@v6
         with:
@@ -487,35 +554,15 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
-  qualify_macos_intel:
-    name: ${{ matrix.target.name }} / ${{ matrix.node.label }}
-    needs: checks_and_pack
-    if: ${{ needs.checks_and_pack.result == 'success' }}
-    runs-on: ${{ matrix.target.runner }}
-    timeout-minutes: 90
-    strategy:
-      fail-fast: false
-      max-parallel: 1
-      matrix:
-        node: *qualification_nodes
-        target:
-          - name: macOS Intel
-            id: macos-x64
-            runner: macos-15-intel
-    permissions:
-      contents: read
-      actions: read
-    steps: *qualification_steps
-
   publish:
     name: Publish and tag release
     needs:
       - validate
       - checks_and_pack
+      - tests
       - compatibility_gate
       - qualify
-      - qualify_macos_intel
-    if: ${{ needs.validate.outputs.release_type != 'test' && needs.compatibility_gate.result == 'success' && needs.qualify.result == 'success' && needs.qualify_macos_intel.result == 'success' }}
+    if: ${{ needs.validate.outputs.release_type != 'test' && needs.compatibility_gate.result == 'success' && needs.tests.result == 'success' && needs.qualify.result == 'success' }}
     runs-on: ubuntu-24.04
     environment: npm-release
     permissions:
@@ -634,7 +681,7 @@ jobs:
           NODE
 
       - name: Attest the exact qualified tarball after all 24 native and runtime lanes pass
-        if: ${{ needs.checks_and_pack.outputs.release_type != 'test' && needs.compatibility_gate.result == 'success' && needs.qualify.result == 'success' }}
+        if: ${{ needs.checks_and_pack.outputs.release_type != 'test' && needs.tests.result == 'success' && needs.compatibility_gate.result == 'success' && needs.qualify.result == 'success' }}
         uses: actions/attest@v4
         with:
           subject-path: ${{ steps.verify_publication.outputs.tarball }}

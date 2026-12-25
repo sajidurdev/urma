@@ -90,6 +90,27 @@ test("generic normalization supports locator identity when yt-dlp has no stable 
   assert.equal(source.canonicalKey, "https://example.test/video.mp4");
 });
 
+test("a video that is not shown to everyone is refused with its own reason", () => {
+  const resolve = (overrides: Record<string, unknown>) => normalizeRemoteResolution({
+    inputUrl: "https://example.test/watch",
+    canonicalUrl: "https://example.test/watch",
+    metadata: metadata(overrides),
+    timeline,
+  }, "v1:restricted");
+
+  // The values yt-dlp gives for `availability`
+  for (const [overrides, reason] of [
+    [{ availability: "private" }, /^This video is private\. .*download the video and give you the file$/u],
+    [{ availability: "premium_only" }, /^This video is only for paying members\. .*download the video/u],
+    [{ availability: "subscriber_only" }, /^This video is only for paying members\. .*download the video/u],
+    [{ availability: "needs_auth" }, /^This video is only shown after signing in\. .*download the video/u],
+    [{ availability: "needs_auth", has_drm: true }, /^This video is protected by DRM, so Urma cannot open it$/u],
+  ] as const) {
+    assert.throws(() => resolve(overrides), { code: "UNSUPPORTED_SOURCE", message: reason });
+  }
+  for (const availability of ["public", "unlisted", null]) assert.doesNotThrow(() => resolve({ availability }));
+});
+
 test("generic normalization rejects prohibited result classes, destinations, and media without video", () => {
   assert.throws(
     () => normalizeRemoteResolution({
