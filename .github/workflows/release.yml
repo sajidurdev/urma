@@ -117,14 +117,15 @@ jobs:
           node-version-file: .node-version
           package-manager-cache: false
 
-      - name: Install media test dependencies
-        shell: bash
-        run: |
-          sudo apt-get update
-          sudo apt-get install --no-install-recommends -y ffmpeg unzip
-          ffmpeg -version
-          ffprobe -version
-          node --experimental-strip-types scripts/prepare-ci-tools.mjs
+      - name: Restore media test tools
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/urma-ci-tools
+          key: media-tools-ubuntu-24.04-${{ hashFiles('scripts/prepare-ci-tools.mjs', 'src/distribution/manifest.ts') }}
+
+      - name: Prepare media test tools
+        timeout-minutes: 5
+        run: node --experimental-strip-types scripts/prepare-ci-tools.mjs ~/.cache/urma-ci-tools
 
       - name: Install locked dependencies
         shell: bash
